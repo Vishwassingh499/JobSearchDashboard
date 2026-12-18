@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 
@@ -660,3 +661,149 @@ def test_track_a_job_you_applied_to_yourself():
     assert a["status"] == "applied" and a["applied_at"] and a["suggestions"]["tracked_only"] and "9981" in a["notes"] and a["url"].endswith("/job/123")
     assert "yourself" in a["events"][-1]["note"] and c.get(f"/api/applications/{app_id}/resume.docx").status_code == 200
     assert c.post(f"/api/applications/track/{job}").status_code == 400 and c.post("/api/applications/track/999999").status_code == 404
+
+
+# ---------- apply for me ----------
+FORM = """<html><body><form>
+<label for=n>Full name *</label><input id=n required>
+<label for=e>Email *</label><input id=e type=email required>
+<label for=p>Phone *</label><input id=p required>
+<label for=r>Resume/CV *</label><input id=r type=file required>
+<label for=l>LinkedIn URL</label><input id=l>
+<label for=s>Expected CTC? *</label><textarea id=s required></textarea>
+<fieldset><legend>Are you authorized to work in India? *</legend>
+<label><input type=radio name=w required> Yes</label><label><input type=radio name=w> No</label></fieldset>
+<label for=g>Gender</label><select id=g><option value="">Select</option><option>Male</option><option>Decline to self-identify</option></select>
+%s
+<button type=button onclick="document.body.innerHTML='<h1>Thank you for applying</h1>'">Submit application</button>
+</form></body></html>"""
+UNKNOWN = '<label for=o>Do you have experience with COBOL? *</label><input id=o required>'
+CONSENT = '<label><input type=checkbox id=c required> I agree to the privacy policy *</label>'
+
+
+def _chrome_or_skip(monkeypatch):
+    import pytest
+    from app import autoapply
+    pytest.importorskip("playwright")
+    monkeypatch.setattr(autoapply, "HEADLESS", True)
+    return autoapply
+
+
+def _profile(autoapply, **kw):
+    return {**autoapply.PROFILE_DEFAULTS, "first_name": "Jane", "last_name": "Doe", "email": "jane@example.com", "phone": "+91 98765 43210",
+            "linkedin": "https://linkedin.com/in/jane", "expected_ctc": "12 LPA", "work_authorized": "Yes", "eeo_decline": True, **kw}
+
+
+def test_apply_profile_answers_only_what_the_user_saved():
+    from app import autoapply, feeds
+    p = _profile(autoapply, answers=[{"match": "cobol", "answer": "3 years"}])
+    assert autoapply.answer_for("First Name *", p) == ("Jane", "text") and autoapply.answer_for("Full name", p) == ("Jane Doe", "text")
+    assert autoapply.answer_for("Are you legally authorized to work in India?", p) == ("Yes", "yesno")
+    assert autoapply.answer_for("Do you have COBOL experience?", p) == ("3 years", "text")
+    assert autoapply.answer_for("Will you require visa sponsorship?", p) == (None, "none")  # not saved -> never guessed
+    assert autoapply.answer_for("Gender", p)[1] == "decline" and autoapply.answer_for("Gender", {**p, "eeo_decline": False}) == (None, "none")
+    assert autoapply.answer_for("Why do you want to work here?", p) == (None, "none")
+    assert autoapply.pick_option(["Select", "Yes, I am", "No"], "Yes", "yesno") == 1
+    assert autoapply.pick_option(["Male", "I prefer not to say"], "", "decline") == 1
+    assert autoapply.missing_profile({**p, "phone": ""}) == ["phone"]
+    assert feeds.detect_apply_target("https://jobs.lever.co/acme/864ac315-d7c5-4cd5-ab44-0e33d08f48f1") == ("lever", "https://jobs.lever.co/acme/864ac315-d7c5-4cd5-ab44-0e33d08f48f1/apply")
+    assert feeds.detect_apply_target("https://boards.greenhouse.io/acme/jobs/12345")[0] == "greenhouse"
+    assert feeds.detect_apply_target("https://www.naukri.com/job/1") == (None, None)
+
+
+def test_form_filling_never_ticks_consent_and_leaves_unknown_questions(monkeypatch, tmp_path):
+    from playwright.async_api import async_playwright
+    autoapply = _chrome_or_skip(monkeypatch)
+    page_file = tmp_path / "form.html"
+    page_file.write_text(FORM % (UNKNOWN + CONSENT))
+    resume = tmp_path / "resume.docx"
+    resume.write_bytes(b"x")
+
+    async def go():
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(channel="chrome", headless=True)
+            page = await browser.new_page()
+            await page.goto(page_file.as_uri())
+            result = await autoapply.fill_form(page, _profile(autoapply), str(resume), "")
+            out = {
+                "values": [await page.input_value(f"#{i}") for i in ("n", "e", "p", "l", "s", "g")],
+                "radio": await page.locator("input[name=w]").first.is_checked(),
+                "consent": await page.locator("#c").is_checked(),
+                "file": await page.evaluate("document.querySelector('#r').files.length"),
+            }
+            await browser.close()
+            return result, out
+    result, out = asyncio.run(go())
+    assert out["values"] == ["Jane Doe", "jane@example.com", "+91 98765 43210", "https://linkedin.com/in/jane", "12 LPA", "Decline to self-identify"]
+    assert out["radio"] and out["file"] == 1
+    assert out["consent"] is False  # legal/consent boxes are only ever ticked by the user
+    assert any("COBOL" in n for n in result["needs"]) and any("privacy policy" in n for n in result["needs"]) and not any("Resume" in n for n in result["needs"])
+
+
+class _Recorder:
+    def __init__(self):
+        self.states, self.confirmed = [], []
+
+
+def _recorder(autoapply):
+    rec = _Recorder()
+    return type("H", (autoapply.Hooks,), {"state": lambda s, i, st, m: rec.states.append(st), "confirmed": lambda s, i, m, shot: rec.confirmed.append((i, m, shot))})(), rec
+
+
+def test_auto_submit_only_when_everything_is_answered(monkeypatch, tmp_path):
+    autoapply = _chrome_or_skip(monkeypatch)
+    resume = tmp_path / "resume.docx"
+    resume.write_bytes(b"x")
+    complete, partial = tmp_path / "complete.html", tmp_path / "partial.html"
+    complete.write_text(FORM % "")
+    partial.write_text(FORM % (UNKNOWN + CONSENT))
+
+    async def go():
+        hooks, done = _recorder(autoapply)
+        await autoapply.run(1, complete.as_uri(), _profile(autoapply), str(resume), "", True, str(tmp_path / "shot.png"), hooks)
+        hooks2, held = _recorder(autoapply)
+        autoapply.start(2, partial.as_uri(), _profile(autoapply), None, "", True, str(tmp_path / "shot2.png"), hooks2)
+        for _ in range(60):
+            await asyncio.sleep(0.5)
+            if autoapply.RUNS[2]["state"] == "ready_for_you":
+                break
+        state_before_stop = dict(autoapply.get_state(2))
+        autoapply.stop(2)
+        await asyncio.sleep(1)
+        return done, state_before_stop, held, autoapply.get_state(2)
+
+    done, before, held, after = asyncio.run(go())
+    assert done.confirmed and "Thank you for applying" in done.confirmed[0][1] and (tmp_path / "shot.png").exists() and autoapply.get_state(1)["state"] == "confirmed"
+    assert before["state"] == "ready_for_you" and any("COBOL" in n for n in before["needs"]) and "privacy" in " ".join(before["needs"])
+    assert not held.confirmed and after["state"] == "stopped"  # nothing was submitted for an incomplete form
+
+
+def test_auto_apply_endpoint_guards_and_hands_off_to_the_runner(monkeypatch):
+    from app import autoapply, main
+    c = TestClient(app)
+    lever = "https://jobs.lever.co/acme/864ac315-d7c5-4cd5-ab44-0e33d08f48f1"
+    job = c.post("/api/jobs/manual", json={"company": "Acme", "title": "SRE", "url": lever, "location": "Bangalore", "description": "Kubernetes"}).json()["id"]
+    other = c.post("/api/jobs/manual", json={"company": "Initech", "title": "SRE", "url": "https://www.naukri.com/job/77", "location": "Bangalore", "description": ""}).json()["id"]
+    app_id = c.post(f"/api/applications/prepare/{job}").json()["id"]
+    other_app = c.post(f"/api/applications/prepare/{other}").json()["id"]
+    assert c.get(f"/api/applications/{app_id}").json()["can_auto_apply"] is True and c.get(f"/api/applications/{other_app}").json()["can_auto_apply"] is False
+    assert c.post(f"/api/applications/{other_app}/auto-apply").status_code == 400  # unsupported site
+    r = c.post(f"/api/applications/{app_id}/auto-apply")
+    assert r.status_code == 400 and "first_name" in r.json()["detail"]  # no profile yet
+
+    saved = c.put("/api/apply-profile", json={"first_name": "Jane", "last_name": "Doe", "email": "jane@example.com", "phone": "123", "bogus": 1,
+                                              "answers": [{"match": "cobol", "answer": "3y"}, {"match": "", "answer": "x"}]}).json()
+    assert saved["profile"]["first_name"] == "Jane" and "bogus" not in saved["profile"] and saved["profile"]["answers"] == [{"match": "cobol", "answer": "3y"}]
+    assert "apply_profile" not in c.get("/api/settings").json()
+
+    calls = []
+    monkeypatch.setattr(autoapply, "start", lambda *a: calls.append(a) or {"state": "starting"})
+    assert c.post(f"/api/applications/{app_id}/auto-apply", json={"submit": True}).json()["state"] == "starting"
+    _, url, profile, resume_path, _, submit, _, _ = calls[0]
+    assert url.endswith("/apply") and profile["email"] == "jane@example.com" and submit is True and resume_path.endswith(".docx") and os.path.exists(resume_path)
+    os.remove(resume_path)
+    assert "auto_started" in [e["kind"] for e in c.get(f"/api/applications/{app_id}").json()["events"]]
+
+    monkeypatch.setattr(main, "AUTO_APPLY_DAILY_CAP", 1)
+    assert c.post(f"/api/applications/{app_id}/auto-apply").status_code == 429
+    assert c.get(f"/api/applications/{app_id}/auto-apply").json()["state"] in ("idle", "starting")

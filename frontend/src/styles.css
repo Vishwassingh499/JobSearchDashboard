@@ -103,3 +103,11 @@ td.actions { min-width:170px; }
 ul { padding-left:18px; margin:4px 0; } ul.good li::marker { color:var(--ok); } ul.bad li::marker { color:var(--bad); }
 ul.timeline { list-style:none; padding:0; } ul.timeline li { padding:3px 0; }
 @media (max-width:900px) { .cards { grid-template-columns:repeat(2,1fr); } .two-col { grid-template-columns:1fr; } }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:4px 14px; margin-bottom:6px; } .grid2 .field input:not([type="checkbox"]), .grid2 .field select { min-width:0; width:100%; }
+button.badge:not(.ok):not(.warn) { background:var(--soft); color:var(--ink); }
+.auto-box { border:1px solid var(--soft-line); background:var(--soft); border-radius:10px; padding:12px; display:flex; flex-direction:column; align-items:flex-start; gap:6px; }
+.auto-box p { margin:0; } .auto-box button.link { padding:0 2px; color:var(--brand); text-decoration:underline; }
+.auto-status { align-self:stretch; border-radius:8px; padding:8px 10px; background:var(--card); border:1px solid var(--line); font-size:13px; }
+.auto-status.confirmed { background:var(--green-bg); color:var(--green-ink); } .auto-status.failed, .auto-status.timed_out { background:var(--red-bg); color:var(--red-ink); }
+.auto-status.ready_for_you { background:var(--amber-bg); color:var(--amber-ink); } .auto-status ul { margin:4px 0 0; }
+@media (max-width:640px) { .grid2 { grid-template-columns:1fr; } }

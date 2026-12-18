@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +17,7 @@ from fastapi.responses import Response  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
-from . import ai, db, docx_edit, feeds, jobapis, linkimport, mailbox, matching, prep, resume as resume_io, salary, sources  # noqa: E402
+from . import ai, autoapply, db, docx_edit, feeds, jobapis, linkimport, mailbox, matching, prep, resume as resume_io, salary, sources  # noqa: E402
 from .options import LEVELS, LOCATIONS, ROLES, ROLE_SEARCH_TERM, SOURCE_LINKS, SOURCES, STATUSES  # noqa: E402
 
 app = FastAPI(title="Job Search Dashboard")
@@ -35,6 +36,14 @@ def latest_resume(c) -> dict | None:
 def parse_job(row: dict) -> dict:
     row["matched"] = json.loads(row.get("matched") or "[]")
     row["missing"] = json.loads(row.get("missing") or "[]")
+    return row
+
+
+def with_apply_target(row: dict) -> dict:
+    """Adds can_auto_apply; jobs saved before this feature get their form URL worked out from the posting link."""
+    if not row.get("apply_url"):
+        row["ats"], row["apply_url"] = feeds.detect_apply_target(row.get("url") or "")
+    row["can_auto_apply"] = bool(row.get("apply_url")) and row.get("ats") in autoapply.SUPPORTED
     return row
 
 
@@ -263,10 +272,11 @@ async def search_jobs():
     with db.conn() as c:
         for j in found:
             c.execute(
-                """INSERT INTO jobs(source, external_id, company, title, location, url, description, posted_at, match_score, matched, missing)
-                   VALUES (:source,:external_id,:company,:title,:location,:url,:description,:posted_at,:match_score,:matched_json,:missing_json)
-                   ON CONFLICT(source, external_id) DO UPDATE SET match_score=excluded.match_score, matched=excluded.matched, missing=excluded.missing""",
-                {**j, "matched_json": json.dumps(j["matched"]), "missing_json": json.dumps(j["missing"])},
+                """INSERT INTO jobs(source, external_id, company, title, location, url, description, posted_at, match_score, matched, missing, ats, apply_url)
+                   VALUES (:source,:external_id,:company,:title,:location,:url,:description,:posted_at,:match_score,:matched_json,:missing_json,:ats,:apply_url)
+                   ON CONFLICT(source, external_id) DO UPDATE SET match_score=excluded.match_score, matched=excluded.matched, missing=excluded.missing,
+                       ats=excluded.ats, apply_url=excluded.apply_url""",
+                {"ats": None, "apply_url": None, **j, "matched_json": json.dumps(j["matched"]), "missing_json": json.dumps(j["missing"])},
             )
     return {"found": len(found), **info}
 
@@ -287,6 +297,7 @@ def list_jobs(min_score: int = 0, show_dismissed: bool = False):
             and sources.passes_filters(r, settings["role"], settings["location"], settings["levels"], settings.get("custom_title", ""))
         ):
             r["salary"] = salary.for_job(r, sources.job_level(r["title"], r["description"]))
+            with_apply_target(r)
             r.pop("description")
             out.append(parse_job(r))
     return out
@@ -318,9 +329,10 @@ def add_manual_job(job: ManualJob):
     with db.conn() as c:
         r = latest_resume(c)
         m = matching.match(r["text"], f"{job.title}\n{job.description}") if r else {"score": 0, "matched": [], "missing": []}
+        ats, apply_url = feeds.detect_apply_target(job.url)
         cur = c.execute(
-            "INSERT INTO jobs(source, external_id, company, title, location, url, description, match_score, matched, missing) VALUES ('Manual',?,?,?,?,?,?,?,?,?)",
-            (uuid.uuid4().hex, job.company, job.title, job.location, job.url, job.description, m["score"], json.dumps(m["matched"]), json.dumps(m["missing"])),
+            "INSERT INTO jobs(source, external_id, company, title, location, url, description, match_score, matched, missing, ats, apply_url) VALUES ('Manual',?,?,?,?,?,?,?,?,?,?,?)",
+            (uuid.uuid4().hex, job.company, job.title, job.location, job.url, job.description, m["score"], json.dumps(m["matched"]), json.dumps(m["missing"]), ats, apply_url),
         )
     return {"id": cur.lastrowid}
 
@@ -399,12 +411,12 @@ def prepare_bulk(limit: int = 10):
 
 
 def _application(c, app_id: int) -> dict:
-    row = c.execute("""SELECT a.*, j.company, j.title, j.location, j.url, j.source, j.match_score, j.description AS job_description,
+    row = c.execute("""SELECT a.*, j.company, j.title, j.location, j.url, j.source, j.match_score, j.description AS job_description, j.ats, j.apply_url,
                               (SELECT format_kind FROM resume WHERE id = a.resume_id) AS format_kind
                        FROM applications a JOIN jobs j ON j.id = a.job_id WHERE a.id=?""", (app_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Application not found")
-    d = dict(row)
+    d = with_apply_target(dict(row))
     d["edits"] = json.loads(d["edits"]) if d.get("edits") is not None else None  # None = text-only resume, [] = formatted resume with no proposed edits
     description = d.pop("job_description") or ""
     d["salary"] = salary.for_job({"title": d["title"], "location": d["location"], "description": description}, sources.job_level(d["title"], description))
@@ -538,18 +550,104 @@ def delete_application(app_id: int):
 def download_resume(app_id: int):
     """The resume as a Word file. For formatted resumes this is the ORIGINAL document with only the accepted line edits applied."""
     with db.conn() as c:
-        a = _application(c, app_id)
-        base = c.execute("SELECT base_docx, original_name FROM resume WHERE id=?", (a["resume_id"],)).fetchone() if a.get("resume_id") else None
-    safe = lambda s: re.sub(r"[^\w-]+", "_", s).strip("_")[:60]  # noqa: E731
-    if a["edits"] is not None and base and base["base_docx"]:
-        data = docx_edit.apply_edits(base["base_docx"], a["edits"])
-        stem = safe(Path(base["original_name"] or "resume").stem) or "resume"
-        name = f"{stem}-{safe(a['company'])}"
-    else:
-        data = resume_io.to_docx(a["tailored_resume"])
-        name = f"resume-{safe(a['company'])}-{safe(a['title'])}"
+        data, name = _resume_file(c, _application(c, app_id))
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     headers={"Content-Disposition": f'attachment; filename="{name}.docx"'})
+
+
+def _resume_file(c, a: dict) -> tuple[bytes, str]:
+    base = c.execute("SELECT base_docx, original_name FROM resume WHERE id=?", (a["resume_id"],)).fetchone() if a.get("resume_id") else None
+    safe = lambda s: re.sub(r"[^\w-]+", "_", s).strip("_")[:60]  # noqa: E731
+    if a["edits"] is not None and base and base["base_docx"]:
+        stem = safe(Path(base["original_name"] or "resume").stem) or "resume"
+        return docx_edit.apply_edits(base["base_docx"], a["edits"]), f"{stem}-{safe(a['company'])}"
+    return resume_io.to_docx(a["tailored_resume"]), f"resume-{safe(a['company'])}-{safe(a['title'])}"
+
+
+# ---------- apply for me (Chrome) ----------
+@app.get("/api/apply-profile")
+def get_apply_profile():
+    return {"profile": db.get_profile(autoapply.PROFILE_DEFAULTS), "required": list(autoapply.REQUIRED_PROFILE), "daily_cap": AUTO_APPLY_DAILY_CAP}
+
+
+@app.put("/api/apply-profile")
+def put_apply_profile(values: dict):
+    clean = {k: v for k, v in values.items() if k in autoapply.PROFILE_DEFAULTS}
+    answers = [{"match": str(a.get("match", "")).strip(), "answer": str(a.get("answer", "")).strip()} for a in clean.get("answers", []) if isinstance(a, dict)]
+    clean["answers"] = [a for a in answers if a["match"] and a["answer"]]
+    db.save_profile({**db.get_profile(autoapply.PROFILE_DEFAULTS), **clean})
+    return get_apply_profile()
+
+
+AUTO_APPLY_DAILY_CAP = int(os.getenv("JOBDASH_AUTO_APPLY_DAILY_CAP", "10"))
+SHOTS = db.DB_PATH.parent / "applications"
+
+
+class _AutoHooks(autoapply.Hooks):
+    LOGGED = {"ready_for_you": "Chrome is open with the form filled; waiting for you to finish it", "failed": "Automatic step failed", "stopped": "Automatic step stopped",
+              "closed": "Chrome window closed before a confirmation page appeared", "timed_out": "Stopped waiting for a confirmation page"}
+
+    def state(self, app_id: int, state: str, message: str) -> None:
+        if state in self.LOGGED:
+            with db.conn() as c:
+                log_event(c, app_id, "auto_" + state, message)
+
+    def confirmed(self, app_id: int, matched: str, screenshot: str | None) -> None:
+        with db.conn() as c:
+            row = c.execute("SELECT status FROM applications WHERE id=?", (app_id,)).fetchone()
+            if row and row["status"] == "draft":
+                c.execute("UPDATE applications SET status='applied', applied_at=?, updated_at=? WHERE id=?", (now(), now(), app_id))
+            log_event(c, app_id, "applied", f"The company's page showed a confirmation (“{matched}”) after the dashboard filled the form in Chrome")
+
+
+class AutoApplyRequest(BaseModel):
+    submit: bool = False
+
+
+@app.post("/api/applications/{app_id}/auto-apply")
+async def auto_apply(app_id: int, body: AutoApplyRequest = AutoApplyRequest()):
+    profile = db.get_profile(autoapply.PROFILE_DEFAULTS)
+    with db.conn() as c:
+        a = _application(c, app_id)
+        if a["status"] != "draft":
+            raise HTTPException(400, "This application was already submitted")
+        if not a["can_auto_apply"]:
+            raise HTTPException(400, "Automatic applying only works for jobs hosted on Greenhouse, Lever or Ashby. Use “Apply on site” for this one.")
+        missing = autoapply.missing_profile(profile)
+        if missing:
+            raise HTTPException(400, "Fill in your apply profile first (missing: " + ", ".join(missing) + ").")
+        busy = autoapply.active_run()
+        if busy is not None:
+            raise HTTPException(409, "Another automatic application is in progress. Finish or stop it first.")
+        today = now()[:10]
+        used = c.execute("SELECT COUNT(*) FROM events WHERE kind='auto_started' AND ts LIKE ?", (today + "%",)).fetchone()[0]
+        if used >= AUTO_APPLY_DAILY_CAP:
+            raise HTTPException(429, f"Daily limit of {AUTO_APPLY_DAILY_CAP} automatic applications reached. This protects your accounts from being flagged as spam.")
+        data, name = _resume_file(c, a)
+        log_event(c, app_id, "auto_started", "Dashboard opened the form in Chrome" + (" and will submit it if everything is answered" if body.submit else " and will fill it for you to review"))
+    folder = Path(tempfile.mkdtemp(prefix="jobdash-"))
+    resume_path = folder / f"{name}.docx"
+    resume_path.write_bytes(data)
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    return autoapply.start(app_id, a["apply_url"], profile, str(resume_path), a.get("cover_note") or "", body.submit, str(SHOTS / f"{app_id}-confirmation.png"), _AutoHooks())
+
+
+@app.get("/api/applications/{app_id}/auto-apply")
+def auto_apply_state(app_id: int):
+    return autoapply.get_state(app_id) or {"state": "idle", "message": "", "needs": [], "filled": []}
+
+
+@app.post("/api/applications/{app_id}/auto-apply/stop")
+def auto_apply_stop(app_id: int):
+    return {"stopped": autoapply.stop(app_id)}
+
+
+@app.get("/api/applications/{app_id}/confirmation.png")
+def confirmation_shot(app_id: int):
+    path = SHOTS / f"{app_id}-confirmation.png"
+    if not path.exists():
+        raise HTTPException(404, "No confirmation screenshot")
+    return Response(path.read_bytes(), media_type="image/png")
 
 
 # ---------- replies & stats ----------

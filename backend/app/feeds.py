@@ -84,6 +84,7 @@ async def fetch_greenhouse(client: httpx.AsyncClient, board: str) -> list[dict]:
             "source": "Greenhouse", "external_id": str(j["id"]), "company": j.get("company_name") or company_name(board), "title": j["title"],
             "location": (j.get("location") or {}).get("name", ""), "url": j["absolute_url"],
             "description": pay + strip_html(j.get("content", "")), "posted_at": j.get("updated_at", ""),
+            "ats": "greenhouse", "apply_url": f"https://job-boards.greenhouse.io/embed/job_app?for={board}&token={j['id']}",
         })
     return out
 
@@ -102,6 +103,7 @@ async def fetch_lever(client: httpx.AsyncClient, company: str) -> list[dict]:
         out.append({
             "source": "Lever", "external_id": j["id"], "company": company_name(company), "title": j["text"], "location": loc, "url": j["hostedUrl"],
             "description": pay + (j.get("descriptionPlain") or ""), "posted_at": _iso(j["createdAt"] / 1000) if j.get("createdAt") else "",
+            "ats": "lever", "apply_url": j.get("applyUrl") or j["hostedUrl"].rstrip("/") + "/apply",
         })
     return out
 
@@ -128,6 +130,7 @@ async def fetch_ashby(client: httpx.AsyncClient, board: str) -> list[dict]:
             "source": "Ashby", "external_id": j["id"], "company": company_name(board), "title": j["title"], "location": location,
             "url": j.get("jobUrl") or j.get("applyUrl") or "", "description": pay + (j.get("descriptionPlain") or strip_html(j.get("descriptionHtml", ""))),
             "posted_at": j.get("publishedAt", ""),
+            "ats": "ashby", "apply_url": j.get("applyUrl") or (j.get("jobUrl") or "").rstrip("/") + "/application",
         })
     return out
 
@@ -312,6 +315,20 @@ _LINKS = [
     ("ashby", rf"api\.ashbyhq\.com/posting-api/job-board/{_SLUG}"),
     ("ashby", rf"jobs\.ashbyhq\.com/{_SLUG}"),
 ]
+
+
+def detect_apply_target(url: str) -> tuple[str | None, str | None]:
+    """(board, form URL) for a job link on a supported application system, so manually added jobs can be auto-applied too."""
+    m = re.search(r"jobs\.lever\.co/([\w.-]+)/([0-9a-f-]{20,})", url or "", re.I)
+    if m:
+        return "lever", f"https://jobs.lever.co/{m.group(1)}/{m.group(2)}/apply"
+    m = re.search(r"jobs\.ashbyhq\.com/([\w.%-]+)/([0-9a-f-]{20,})", url or "", re.I)
+    if m:
+        return "ashby", f"https://jobs.ashbyhq.com/{m.group(1)}/{m.group(2)}/application"
+    m = re.search(r"greenhouse\.io/([\w.-]+)/jobs/(\d+)", url or "", re.I) or re.search(r"greenhouse\.io/embed/job_app\?for=([\w.-]+)&token=(\d+)", url or "", re.I)
+    if m and m.group(1).lower() != "embed":
+        return "greenhouse", f"https://job-boards.greenhouse.io/embed/job_app?for={m.group(1)}&token={m.group(2)}"
+    return None, None
 
 
 def parse_company_input(text: str) -> list[tuple[str, str]]:

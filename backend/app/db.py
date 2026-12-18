@@ -60,6 +60,7 @@ def init():
         for table, column, ddl in (
             ("resume", "original_name", "TEXT"), ("resume", "base_docx", "BLOB"), ("resume", "format_kind", "TEXT"), ("resume", "format_note", "TEXT"),
             ("applications", "edits", "TEXT"), ("applications", "resume_id", "INTEGER"),
+            ("jobs", "ats", "TEXT"), ("jobs", "apply_url", "TEXT"),
         ):
             if column not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
@@ -69,7 +70,7 @@ def get_settings() -> dict:
     with conn() as c:
         rows = c.execute("SELECT key, value FROM settings").fetchall()
     out = dict(DEFAULT_SETTINGS)
-    out.update({r["key"]: json.loads(r["value"]) for r in rows})
+    out.update({r["key"]: json.loads(r["value"]) for r in rows if r["key"] != "apply_profile"})
     # Heal values saved by older versions (renamed roles, removed settings).
     if out["role"] not in ROLES:
         out["role"] = DEFAULT_SETTINGS["role"]
@@ -82,6 +83,17 @@ def save_settings(values: dict):
         for k, v in values.items():
             if k in DEFAULT_SETTINGS:
                 c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (k, json.dumps(v)))
+
+
+def get_profile(defaults: dict) -> dict:
+    with conn() as c:
+        row = c.execute("SELECT value FROM settings WHERE key='apply_profile'").fetchone()
+    return {**defaults, **(json.loads(row["value"]) if row else {})}
+
+
+def save_profile(profile: dict):
+    with conn() as c:
+        c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('apply_profile', ?)", (json.dumps(profile),))
 
 
 def rows(c, sql, args=()):

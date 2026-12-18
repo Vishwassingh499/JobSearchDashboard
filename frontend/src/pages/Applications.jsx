@@ -5,7 +5,7 @@ import PrepDialog from './PrepDialog.jsx'
 
 const MANUAL_STATUSES = ['applied', 'acknowledged', 'assessment', 'interview', 'offer', 'rejected', 'withdrawn']
 
-export default function Applications({ notify, connectAi }) {
+export default function Applications({ notify, connectAi, openProfile }) {
   const [apps, setApps] = useState([])
   const [open, setOpen] = useState(null)
   const [filter, setFilter] = useState('all')
@@ -44,12 +44,12 @@ export default function Applications({ notify, connectAi }) {
           </tbody>
         </table>
       </section>
-      {open && <Detail id={open} notify={notify} connectAi={connectAi} onClose={() => { setOpen(null); load() }} />}
+      {open && <Detail id={open} notify={notify} connectAi={connectAi} openProfile={openProfile} onClose={() => { setOpen(null); load() }} />}
     </>
   )
 }
 
-function Detail({ id, notify, connectAi, onClose }) {
+function Detail({ id, notify, connectAi, openProfile, onClose }) {
   const [prepOpen, setPrepOpen] = useState(false)
   const [a, setA] = useState(null)
   const [resume, setResume] = useState('')
@@ -91,7 +91,7 @@ function Detail({ id, notify, connectAi, onClose }) {
         <p><StatusPill status={a.status} /> <a href={a.url} target="_blank" rel="noreferrer">Application page ↗</a> {s.match_score != null && <>Match <Score value={s.match_score} /></>}
           {a.salary && <> &nbsp;Salary: <Salary salary={a.salary} /></>} &nbsp;<button className="secondary" onClick={() => setPrepOpen(true)}>Interview prep</button></p>
         {isDraft ? (
-          <p className="muted small">Not submitted yet. Applications are submitted on the company's own website. This dashboard can't do that for you or see it happen, so you confirm it here once you have.</p>
+          <p className="muted small">Not submitted yet. {a.can_auto_apply ? 'Use “Review & apply” to let the dashboard fill the form in Chrome, or submit it yourself.' : 'This site can’t be filled automatically, so you submit it on the company’s website and confirm it here.'} It only shows as applied once a confirmation page is seen or you confirm.</p>
         ) : (
           <div className="callout">
             <b>Submitted</b> on {fmtDate(a.applied_at)} (confirmed by you).{' '}
@@ -105,7 +105,7 @@ function Detail({ id, notify, connectAi, onClose }) {
           </div>
         )}
         {prepOpen && <PrepDialog jobId={a.job_id} notify={notify} connectAi={connectAi} onClose={() => setPrepOpen(false)} />}
-        {review && <ReviewDialog a={a} id={id} save={save} notify={notify} accepted={edits ? edits.filter((e) => e.accepted).length : null} total={edits ? edits.length : null}
+        {review && <ReviewDialog a={a} id={id} save={save} notify={notify} openProfile={openProfile} accepted={edits ? edits.filter((e) => e.accepted).length : null} total={edits ? edits.length : null}
           onClose={() => setReview(false)} onDone={async () => { setReview(false); apply(await api(`/applications/${id}`)) }} />}
         {!s.ai_used && !s.tracked_only && <p className="muted">Basic mode: your content is not rewritten. Connect an AI provider (AI badge, top right) for tailoring. {s.ai_error && <span className="error-text">({s.ai_error})</span>}</p>}
 
@@ -188,13 +188,40 @@ function Detail({ id, notify, connectAi, onClose }) {
   )
 }
 
-// The three steps of applying. Nothing is marked as applied until the user says they submitted it on the company's site.
-function ReviewDialog({ a, id, save, notify, accepted, total, onClose, onDone }) {
+// Applying: either the dashboard fills the form in Chrome, or you submit it yourself. Nothing is marked as applied until the company's
+// confirmation page is seen (automatic) or you say you submitted it (manual).
+const AUTO_DONE = ['confirmed', 'failed', 'closed', 'stopped', 'timed_out']
+
+function ReviewDialog({ a, id, save, notify, openProfile, accepted, total, onClose, onDone }) {
   const [downloaded, setDownloaded] = useState(false)
   const [checked, setChecked] = useState(false)
   const [opened, setOpened] = useState(false)
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
+  const [submitForMe, setSubmitForMe] = useState(false)
+  const [auto, setAuto] = useState(null)
+
+  const running = auto && !AUTO_DONE.includes(auto.state) && auto.state !== 'idle'
+  useEffect(() => { api(`/applications/${id}/auto-apply`).then(setAuto).catch(() => {}) }, [id])
+  useEffect(() => {
+    if (!running) return undefined
+    const t = setInterval(async () => {
+      const s = await api(`/applications/${id}/auto-apply`).catch(() => null)
+      if (!s) return
+      setAuto(s)
+      if (s.state === 'confirmed') { notify('The company’s page confirmed your application. Marked as applied.'); onDone() }
+    }, 2000)
+    return () => clearInterval(t)
+  }, [running, id])
+
+  const startAuto = async () => {
+    setBusy(true)
+    try {
+      await save()
+      setAuto(await api(`/applications/${id}/auto-apply`, { method: 'POST', body: { submit: submitForMe } }))
+    } catch (e) { notify(e.message, true) } finally { setBusy(false) }
+  }
+  const stopAuto = async () => { await api(`/applications/${id}/auto-apply/stop`, { method: 'POST' }); setAuto({ ...auto, state: 'stopped', message: 'Stopped.' }) }
 
   const download = async () => {
     await save()
@@ -222,7 +249,7 @@ function ReviewDialog({ a, id, save, notify, accepted, total, onClose, onDone })
           <h2>Apply to {a.company}</h2>
           <button className="link" onClick={onClose}>Close ✕</button>
         </div>
-        <p className="muted small">Three steps. The application is submitted on the company's own website by you; this dashboard can't submit it or see it happen, so it only records "Applied" after you confirm below.</p>
+        <p className="muted small">The dashboard can fill the company's form for you in Chrome, or you can submit it yourself. Either way it records "Applied" only once it has seen the company's confirmation page or you tell it you submitted.</p>
 
         <h3>1. Download and check your resume</h3>
         <p className="small">{total === null ? 'Your tailored resume as a Word file.' : `Your original resume with ${accepted} of ${total} proposed edits applied; the formatting is untouched.`}</p>
@@ -232,11 +259,40 @@ function ReviewDialog({ a, id, save, notify, accepted, total, onClose, onDone })
           I opened it and checked the wording and formatting
         </label>
 
-        <h3>2. Submit on the company's website</h3>
-        <button disabled={!checked} onClick={openPage}>{opened ? 'Open the application page again ↗' : 'Open the application page ↗'}</button>
-        <p className="muted small">Attach the file you just downloaded and submit the form. Keep any confirmation page or reference number.</p>
+        <h3>2. Apply</h3>
+        {a.can_auto_apply ? (
+          <div className="auto-box">
+            <b>Apply for me in Chrome</b>
+            <p className="muted small">
+              Opens {a.company}'s real application form in a Chrome window, fills it from your <button className="link" onClick={openProfile}>apply profile</button> and
+              attaches the resume above (with your accepted edits). It never ticks legal or consent boxes, never invents answers, and can't get past captchas or
+              verification codes: anything it can't do is left for you in that window, and it keeps watching for the confirmation page.
+            </p>
+            <label className="check">
+              <input type="checkbox" checked={submitForMe} disabled={running} onChange={(e) => setSubmitForMe(e.target.checked)} />
+              Also press Submit for me when every question was answered
+            </label>
+            {!running && <button disabled={!checked || busy} onClick={startAuto}>{busy ? 'Starting…' : auto && auto.state !== 'idle' ? 'Run again' : 'Apply for me'}</button>}
+            {running && <button className="secondary" onClick={stopAuto}>Stop</button>}
+            {!checked && <p className="muted small">Tick the check in step 1 first.</p>}
+            {auto && auto.state !== 'idle' && (
+              <div className={`auto-status ${auto.state}`}>
+                <b>{({ starting: 'Starting', filling: 'Filling in the form', ready_for_you: 'Your turn in Chrome', submitting: 'Submitting', confirmed: 'Confirmed', failed: 'Failed', closed: 'Window closed', stopped: 'Stopped', timed_out: 'Timed out' })[auto.state] || auto.state}</b>
+                <div>{auto.message}</div>
+                {!!auto.filled?.length && <small className="muted">Filled: {auto.filled.join(', ')}</small>}
+                {!!auto.needs?.length && <ul>{auto.needs.map((n) => <li key={n}>{n}</li>)}</ul>}
+              </div>
+            )}
+          </div>
+        ) : (
+          <p className="muted small">Automatic applying only works for jobs hosted on Greenhouse, Lever or Ashby. This one has to be submitted by you, below.</p>
+        )}
 
-        <h3>3. Confirm it's submitted</h3>
+        <b style={{ display: 'block', marginTop: 12 }}>{a.can_auto_apply ? 'Or apply yourself' : 'Apply yourself'}</b>
+        <button className="secondary" disabled={!checked} onClick={openPage}>{opened ? 'Open the application page again ↗' : 'Open the application page ↗'}</button>
+        <p className="muted small">Attach the file you downloaded and submit the form. Keep any confirmation page or reference number.</p>
+
+        <h3>3. Confirm it's submitted (only if you applied yourself)</h3>
         <label className="field"><span>Confirmation (optional: reference number, confirmation link or email subject)</span>
           <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. Application #48213" />
         </label>

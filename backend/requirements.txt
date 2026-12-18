@@ -9,3 +9,4 @@ python-dotenv>=1.0
 pytest>=8.0
 truststore>=0.10
 pdf2docx>=0.5.8
+playwright>=1.45
