@@ -32,8 +32,8 @@ export default function AiDialog({ status, onClose, onChanged, notify }) {
     e.preventDefault()
     setBusy('connect'); setError('')
     try {
-      await api('/ai/connect', { method: 'POST', body })
-      notify('AI connected. Re-analyse your resume to use it.')
+      const r = await api('/ai/connect', { method: 'POST', body })
+      notify(`AI connected (${r.ai_model}${model && r.ai_model !== model ? `; “${model}” wasn't available, so this one was used` : ''}). Re-analyse your resume to use it.`)
       onChanged(); onClose()
     } catch (err) { setError(err.message) } finally { setBusy('') }
   }

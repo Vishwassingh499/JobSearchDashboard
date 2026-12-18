@@ -44,7 +44,9 @@ MAX_JOB_CHARS = 6000
 
 
 class AIError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 def _path() -> Path:
@@ -93,7 +95,8 @@ def _error_from(resp: httpx.Response) -> AIError:
     if code in (401, 403) or (code == 400 and "api key" in detail.lower()):
         return AIError("The provider rejected the API key. Check that it is correct and enabled.")
     if code == 404:
-        return AIError("Model or endpoint not found. Check the model name (use 'Load models') and base URL.")
+        hint = " Turn on “Free model publication” at openrouter.ai/settings/privacy, or pick a model without a data-policy restriction." if "data policy" in detail.lower() else ""
+        return AIError(f"The provider says this model or endpoint doesn't exist for your key: “{detail[:160] or 'not found'}”. Use 'Load models' and pick one from the list, and check the base URL.{hint}", 404)
     if code == 429:
         return AIError("Rate limit or quota reached on this provider. Wait a bit or switch model/provider.")
     return AIError(f"Provider error {code}: {detail[:200]}")
@@ -171,8 +174,25 @@ def list_models(provider: str, api_key: str, base_url: str) -> dict:
             continue
         models.append(mid)
     models.sort()
-    preferred = [m for m in models if "flash" in m or "gemma" in m or "llama" in m or "qwen" in m]
-    return {"models": models, "suggested": (preferred or models or [""])[0]}
+    return {"models": models, "suggested": (ranked(provider, models) or [""])[0]}
+
+
+_UNSTABLE = re.compile(r"preview|exp|thinking|tuning|learnlm|vision|computer|customtools|deep-research|nano|banana", re.I)
+
+
+def ranked(provider: str, models: list[str]) -> list[str]:
+    """Best-first: for Gemini the newest stable Flash model (older ones get retired and 404), otherwise the usual small instruction models."""
+    if provider == "gemini":
+        def key(m: str):
+            v = re.search(r"gemini-(\d+(?:\.\d+)?)-flash(-lite)?$", m)
+            return (0, -float(v.group(1)), 1 if v.group(2) else 0) if v else (1, 0, 0)
+        stable = [m for m in models if not _UNSTABLE.search(m)]
+        return sorted(stable, key=key) + [m for m in models if m not in stable]
+    if provider == "openrouter":
+        order = ("llama-3.3-70b", "gpt-oss", "qwen", "gemma", "llama", "mistral")
+        return sorted(models, key=lambda m: next((i for i, k in enumerate(order) if k in m.lower()), len(order)))
+    preferred = [m for m in models if any(k in m for k in ("flash", "gemma", "llama", "qwen"))]
+    return preferred + [m for m in models if m not in preferred]
 
 
 def connect(provider: str, api_key: str, model: str, base_url: str) -> None:
@@ -187,7 +207,22 @@ def connect(provider: str, api_key: str, model: str, base_url: str) -> None:
         raise ValueError("Enter the API base URL.")
     if not cfg["model"]:
         raise ValueError("Choose a model (click 'Load models').")
-    _chat(cfg, "Reply with the word ok.", "ping", 1000)  # raises AIError if it doesn't work
+    try:
+        _chat(cfg, "Reply with the word ok.", "ping", 1000)  # raises AIError if it doesn't work
+    except AIError as first:
+        # A 404 usually means that particular model isn't available to this key (retired, not enabled, not pulled). Try the provider's best alternatives.
+        if first.status != 404 or provider not in ("gemini", "openrouter", "custom"):
+            raise
+        alternatives = [m for m in ranked(provider, list_models(provider, cfg["api_key"], cfg["base_url"])["models"]) if m != cfg["model"]][:5]
+        for m in alternatives:
+            try:
+                _chat({**cfg, "model": m}, "Reply with the word ok.", "ping", 1000)
+            except AIError:
+                continue
+            cfg["model"] = m
+            break
+        else:
+            raise first
     path = _path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

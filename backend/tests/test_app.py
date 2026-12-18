@@ -807,3 +807,33 @@ def test_auto_apply_endpoint_guards_and_hands_off_to_the_runner(monkeypatch):
     monkeypatch.setattr(main, "AUTO_APPLY_DAILY_CAP", 1)
     assert c.post(f"/api/applications/{app_id}/auto-apply").status_code == 429
     assert c.get(f"/api/applications/{app_id}/auto-apply").json()["state"] in ("idle", "starting")
+
+
+def test_ai_connect_falls_back_when_the_chosen_model_is_not_available(monkeypatch):
+    import pytest
+    from app import ai
+    gemini = ["gemini-1.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-preview-05-20", "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro", "gemma-3-27b-it"]
+    assert ai.ranked("gemini", gemini)[:3] == ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]  # newest stable Flash first, previews last
+    assert ai.ranked("openrouter", ["a/zzz:free", "meta-llama/llama-3.3-70b-instruct:free"])[0].startswith("meta-llama/llama-3.3")
+
+    tried = []
+
+    def fake_chat(cfg, system, user, max_tokens):
+        tried.append(cfg["model"])
+        if cfg["model"] != "gemini-2.5-flash":
+            raise ai.AIError("not found", 404)
+        return "ok"
+
+    monkeypatch.setattr(ai, "_chat", fake_chat)
+    monkeypatch.setattr(ai, "list_models", lambda *a: {"models": gemini})
+    try:
+        ai.connect("gemini", "key", "gemini-1.5-flash", "")
+        assert tried == ["gemini-1.5-flash", "gemini-2.5-flash"] and ai.describe()["ai_model"] == "gemini-2.5-flash"
+        monkeypatch.setattr(ai, "_chat", lambda *a: (_ for _ in ()).throw(ai.AIError("nope", 404)))
+        with pytest.raises(ai.AIError):
+            ai.connect("gemini", "key", "gemini-1.5-flash", "")
+        monkeypatch.setattr(ai, "_chat", lambda *a: (_ for _ in ()).throw(ai.AIError("bad key", 401)))
+        with pytest.raises(ai.AIError, match="bad key"):
+            ai.connect("gemini", "key", "gemini-2.5-flash", "")  # other errors are not retried
+    finally:
+        ai.disconnect()
