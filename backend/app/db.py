@@ -1,0 +1,74 @@
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+from .options import DEFAULT_SETTINGS
+
+DB_PATH = Path(os.getenv("JOBDASH_DB", Path(__file__).resolve().parent.parent / "data" / "jobs.db"))
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS resume (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT, text TEXT NOT NULL,
+    analysis TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, external_id TEXT,
+    company TEXT, title TEXT, location TEXT, url TEXT, description TEXT,
+    posted_at TEXT, match_score INTEGER DEFAULT 0, matched TEXT DEFAULT '[]',
+    missing TEXT DEFAULT '[]', dismissed INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(source, external_id)
+);
+CREATE TABLE IF NOT EXISTS applications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL REFERENCES jobs(id),
+    status TEXT NOT NULL DEFAULT 'draft', tailored_resume TEXT, suggestions TEXT DEFAULT '{}',
+    cover_note TEXT, notes TEXT DEFAULT '', applied_at TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(job_id)
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, application_id INTEGER NOT NULL REFERENCES applications(id),
+    ts TEXT DEFAULT CURRENT_TIMESTAMP, kind TEXT, note TEXT, message_id TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_msg ON events(application_id, message_id) WHERE message_id IS NOT NULL;
+"""
+
+
+@contextmanager
+def conn():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield c
+        c.commit()
+    finally:
+        c.close()
+
+
+def init():
+    with conn() as c:
+        c.executescript(SCHEMA)
+
+
+def get_settings() -> dict:
+    with conn() as c:
+        rows = c.execute("SELECT key, value FROM settings").fetchall()
+    out = dict(DEFAULT_SETTINGS)
+    out.update({r["key"]: json.loads(r["value"]) for r in rows})
+    return out
+
+
+def save_settings(values: dict):
+    with conn() as c:
+        for k, v in values.items():
+            if k in DEFAULT_SETTINGS:
+                c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (k, json.dumps(v)))
+
+
+def rows(c, sql, args=()):
+    return [dict(r) for r in c.execute(sql, args).fetchall()]
