@@ -1,33 +1,202 @@
-"""Claude-powered resume analysis and per-job tailoring, with heuristic fallbacks."""
+"""AI resume analysis and per-job tailoring (Claude or any OpenAI-compatible provider), with heuristic fallbacks."""
 import json
 import os
 import re
+from pathlib import Path
 
-from . import matching
+import httpx
 
-MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5")
+from . import db, matching
+from .sources import ssl_context
+
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5")
+
+# Everything except Anthropic is spoken to through the OpenAI-style /chat/completions API.
+PROVIDERS = {
+    "gemini": {
+        "label": "Google Gemini (free tier)", "needs_key": True, "key_url": "https://aistudio.google.com/apikey",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "note": "Free keys have rate limits. Google may use free-tier prompts to improve its products, so your resume text would be shared.",
+    },
+    "openrouter": {
+        "label": "OpenRouter (free models)", "needs_key": True, "key_url": "https://openrouter.ai/keys",
+        "base_url": "https://openrouter.ai/api/v1",
+        "note": "Only models priced at $0 are listed. Free models are rate limited and some providers log prompts.",
+    },
+    "ollama": {
+        "label": "Ollama (runs on this computer, free and private)", "needs_key": False, "key_url": "https://ollama.com/download",
+        "base_url": "http://localhost:11434/v1",
+        "note": "Install Ollama, run `ollama pull <model>`, and keep it running. Nothing leaves your machine. Small local models write weaker resumes.",
+    },
+    "custom": {
+        "label": "Other OpenAI-compatible API", "needs_key": True, "key_url": "", "base_url": "",
+        "note": "Any service that offers /chat/completions (Groq, Together, LM Studio, ...). Enter its base URL.",
+    },
+    "anthropic": {
+        "label": "Anthropic Claude (paid)", "needs_key": True, "key_url": "https://console.anthropic.com", "base_url": "",
+        "note": "Best quality for resume tailoring. Billed per use.",
+    },
+}
+
+# Free tiers cap request sizes, so keep prompts compact.
+MAX_RESUME_CHARS = 10000
+MAX_JOB_CHARS = 6000
+
+
+class AIError(Exception):
+    pass
+
+
+def _path() -> Path:
+    return db.DB_PATH.parent / "ai.json"
+
+
+def get_config() -> dict | None:
+    """ANTHROPIC_API_KEY in the environment wins; otherwise use what was saved from the dashboard."""
+    key = os.getenv("ANTHROPIC_API_KEY")
+    if key:
+        return {"provider": "anthropic", "api_key": key, "model": ANTHROPIC_MODEL, "base_url": ""}
+    try:
+        cfg = json.loads(_path().read_text())
+        return cfg if cfg.get("provider") in PROVIDERS and cfg.get("model") else None
+    except (OSError, ValueError):
+        return None
 
 
 def available() -> bool:
-    return bool(os.getenv("ANTHROPIC_API_KEY"))
+    return get_config() is not None
 
 
-def _client():
-    import anthropic
-    import httpx
-
-    from .sources import ssl_context
-    return anthropic.Anthropic(http_client=httpx.Client(verify=ssl_context(), timeout=120))
+def describe() -> dict:
+    cfg = get_config()
+    return {"ai_provider": cfg["provider"] if cfg else None, "ai_model": cfg["model"] if cfg else None}
 
 
 def _json_from(text: str) -> dict:
     m = re.search(r"\{.*\}", text, re.S)
-    return json.loads(m.group(0) if m else text)
+    try:
+        return json.loads(m.group(0) if m else text)
+    except ValueError:
+        raise AIError("The model did not return valid JSON. Try a stronger model.")
+
+
+def _error_from(resp: httpx.Response) -> AIError:
+    detail = ""
+    try:
+        body = resp.json()
+        body = body[0] if isinstance(body, list) and body else body
+        err = body.get("error", body) if isinstance(body, dict) else body
+        detail = err.get("message", "") if isinstance(err, dict) else str(err)
+    except ValueError:
+        detail = resp.text
+    code = resp.status_code
+    if code in (401, 403) or (code == 400 and "api key" in detail.lower()):
+        return AIError("The provider rejected the API key. Check that it is correct and enabled.")
+    if code == 404:
+        return AIError("Model or endpoint not found. Check the model name (use 'Load models') and base URL.")
+    if code == 429:
+        return AIError("Rate limit or quota reached on this provider. Wait a bit or switch model/provider.")
+    return AIError(f"Provider error {code}: {detail[:200]}")
+
+
+def _request(method: str, url: str, cfg: dict, **kwargs) -> httpx.Response:
+    headers = {"Content-Type": "application/json"}
+    if cfg.get("api_key"):
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+    try:
+        resp = httpx.request(method, url, headers=headers, timeout=180, verify=ssl_context(), **kwargs)
+    except httpx.ConnectError:
+        raise AIError(f"Could not connect to {url.split('/chat')[0].split('/models')[0]}. Is the service running and reachable from this network?")
+    except httpx.TimeoutException:
+        raise AIError("The AI provider took too long to respond.")
+    except httpx.HTTPError as e:
+        raise AIError(f"Network error talking to the AI provider: {type(e).__name__}")
+    if resp.status_code >= 400:
+        raise _error_from(resp)
+    return resp
+
+
+def _chat(cfg: dict, system: str, user: str, max_tokens: int) -> str:
+    if cfg["provider"] == "anthropic":
+        import anthropic
+        client = anthropic.Anthropic(api_key=cfg["api_key"], http_client=httpx.Client(verify=ssl_context(), timeout=120))
+        try:
+            msg = client.messages.create(model=cfg["model"], max_tokens=max_tokens, system=system, messages=[{"role": "user", "content": user}])
+        except anthropic.AuthenticationError:
+            raise AIError("Anthropic rejected the API key.")
+        except anthropic.RateLimitError:
+            raise AIError("Anthropic rate limit reached. Try again shortly.")
+        except anthropic.APIError as e:
+            raise AIError(f"Anthropic error: {str(e)[:200]}")
+        return "".join(b.text for b in msg.content if b.type == "text")
+    payload = {
+        "model": cfg["model"], "max_tokens": max_tokens, "temperature": 0.2,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+    }
+    resp = _request("POST", f"{cfg['base_url'].rstrip('/')}/chat/completions", cfg, json=payload)
+    try:
+        return resp.json()["choices"][0]["message"].get("content") or ""
+    except (KeyError, IndexError, ValueError):
+        raise AIError("Unexpected response from the AI provider.")
 
 
 def _ask(system: str, user: str, max_tokens: int = 4000) -> dict:
-    msg = _client().messages.create(model=MODEL, max_tokens=max_tokens, system=system, messages=[{"role": "user", "content": user}])
-    return _json_from("".join(b.text for b in msg.content if b.type == "text"))
+    return _json_from(_chat(get_config(), system, user, max_tokens))
+
+
+_NON_TEXT = re.compile(r"embed|imagen|image|tts|veo|lyria|audio|live|robotics|aqa|transcribe", re.I)
+
+
+def list_models(provider: str, api_key: str, base_url: str) -> dict:
+    spec = PROVIDERS.get(provider)
+    if not spec or provider == "anthropic":
+        return {"models": [], "suggested": ANTHROPIC_MODEL if provider == "anthropic" else ""}
+    cfg = {"provider": provider, "api_key": api_key.strip(), "base_url": (base_url or spec["base_url"]).strip()}
+    if not cfg["base_url"]:
+        raise AIError("Enter the API base URL first.")
+    data = _request("GET", f"{cfg['base_url'].rstrip('/')}/models", cfg).json()
+    items = data.get("data", data) if isinstance(data, dict) else data
+    models = []
+    for m in items if isinstance(items, list) else []:
+        mid = (m.get("id") or m.get("name") or "") if isinstance(m, dict) else str(m)
+        mid = mid.removeprefix("models/")
+        if not mid:
+            continue
+        if provider == "openrouter":
+            pricing = m.get("pricing") or {}
+            out_mods = (m.get("architecture") or {}).get("output_modalities") or ["text"]
+            if str(pricing.get("prompt")) != "0" or str(pricing.get("completion")) != "0" or out_mods != ["text"] or _NON_TEXT.search(mid):
+                continue
+        elif provider == "gemini" and _NON_TEXT.search(mid):
+            continue
+        models.append(mid)
+    models.sort()
+    preferred = [m for m in models if "flash" in m or "gemma" in m or "llama" in m or "qwen" in m]
+    return {"models": models, "suggested": (preferred or models or [""])[0]}
+
+
+def connect(provider: str, api_key: str, model: str, base_url: str) -> None:
+    """Verifies the provider answers with these settings, then saves them (file readable only by you)."""
+    spec = PROVIDERS.get(provider)
+    if not spec:
+        raise ValueError("Unknown provider")
+    cfg = {"provider": provider, "api_key": api_key.strip(), "model": model.strip() or (ANTHROPIC_MODEL if provider == "anthropic" else ""), "base_url": (base_url or spec["base_url"]).strip()}
+    if spec["needs_key"] and not cfg["api_key"]:
+        raise ValueError("An API key is required for this provider.")
+    if provider != "anthropic" and not cfg["base_url"]:
+        raise ValueError("Enter the API base URL.")
+    if not cfg["model"]:
+        raise ValueError("Choose a model (click 'Load models').")
+    _chat(cfg, "Reply with the word ok.", "ping", 1000)  # raises AIError if it doesn't work
+    path = _path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f)
+
+
+def disconnect() -> None:
+    _path().unlink(missing_ok=True)
 
 
 ANALYZE_SYSTEM = """You are a technical recruiter reviewing an entry-level software developer resume.
@@ -48,9 +217,12 @@ def analyze_resume(text: str) -> dict:
     if not available():
         return base
     try:
-        res = _ask(ANALYZE_SYSTEM, f"RESUME:\n{text[:12000]}")
+        res = _ask(ANALYZE_SYSTEM, f"RESUME:\n{text[:MAX_RESUME_CHARS]}")
+        if not isinstance(res.get("score"), (int, float)):
+            raise AIError("The model's answer was missing a score. Try a stronger model.")
         res["ai_used"] = True
         res.setdefault("issues", base["issues"])
+        res.setdefault("skills", base["skills"])
         return res
     except Exception as exc:  # fall back rather than blocking the user
         base["ai_error"] = str(exc)
@@ -58,11 +230,18 @@ def analyze_resume(text: str) -> dict:
 
 
 def tailor_resume(resume_text: str, job: dict) -> dict:
-    jd = f"{job['title']} at {job['company']} ({job.get('location', '')})\n\n{job.get('description', '')[:8000]}"
+    jd = f"{job['title']} at {job['company']} ({job.get('location', '')})\n\n{job.get('description', '')[:MAX_JOB_CHARS]}"
     m = matching.match(resume_text, jd)
     if available():
         try:
-            res = _ask(TAILOR_SYSTEM, f"JOB POSTING:\n{jd}\n\nCANDIDATE RESUME:\n{resume_text[:12000]}", 6000)
+            res = _ask(TAILOR_SYSTEM, f"JOB POSTING:\n{jd}\n\nCANDIDATE RESUME:\n{resume_text[:MAX_RESUME_CHARS]}", 4000)
+            if not isinstance(res.get("tailored_resume"), str) or len(res["tailored_resume"]) < 100:
+                raise AIError("The model did not return a usable resume. Try a stronger model.")
+            res.setdefault("changes", [])
+            res.setdefault("suggestions", [])
+            res.setdefault("missing_skills", m["missing"])
+            res.setdefault("match_score", m["score"])
+            res.setdefault("cover_note", "")
             res["ai_used"] = True
             return res
         except Exception as exc:
@@ -78,7 +257,7 @@ def _heuristic_tailor(resume_text: str, job: dict, m: dict, err: str | None) -> 
     if m["matched"]:
         tailored = f"{resume_text.rstrip()}\n\n## Skills relevant to this role\n- {', '.join(m['matched'])}\n"
     suggestions = [f"The posting mentions '{s}' - add it only if you have real experience with it." for s in m["missing"][:8]]
-    suggestions.append("Set ANTHROPIC_API_KEY to enable full AI tailoring of bullet points and summary.")
+    suggestions.append("Connect an AI provider (the AI badge, top right) to enable full tailoring of bullet points and summary.")
     return {
         "tailored_resume": tailored,
         "changes": [{"section": "Skills", "change": "Added a line listing your skills that the posting asks for", "reason": "Helps ATS keyword matching"}] if m["matched"] else [],

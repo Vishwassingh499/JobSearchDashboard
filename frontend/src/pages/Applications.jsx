@@ -83,7 +83,7 @@ function Detail({ id, notify, onClose }) {
           <button className="link" onClick={onClose}>Close ✕</button>
         </div>
         <p><StatusPill status={a.status} /> <a href={a.url} target="_blank" rel="noreferrer">Open job posting ↗</a> {s.match_score != null && <>Match <Score value={s.match_score} /></>}</p>
-        {!s.ai_used && <p className="muted">Basic mode: your content is not rewritten. Add an Anthropic key for AI tailoring. {s.ai_error && <span className="error-text">({s.ai_error})</span>}</p>}
+        {!s.ai_used && <p className="muted">Basic mode: your content is not rewritten. Connect an AI provider (AI badge, top right) for tailoring. {s.ai_error && <span className="error-text">({s.ai_error})</span>}</p>}
 
         <div className="two-col">
           <div>

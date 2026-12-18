@@ -4,7 +4,7 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from .options import DEFAULT_SETTINGS
+from .options import DEFAULT_SETTINGS, LEVELS, ROLES
 
 DB_PATH = Path(os.getenv("JOBDASH_DB", Path(__file__).resolve().parent.parent / "data" / "jobs.db"))
 
@@ -60,6 +60,10 @@ def get_settings() -> dict:
         rows = c.execute("SELECT key, value FROM settings").fetchall()
     out = dict(DEFAULT_SETTINGS)
     out.update({r["key"]: json.loads(r["value"]) for r in rows})
+    # Heal values saved by older versions (renamed roles, removed settings).
+    if out["role"] not in ROLES:
+        out["role"] = DEFAULT_SETTINGS["role"]
+    out["levels"] = [lv for lv in out["levels"] if lv in LEVELS]
     return out
 
 

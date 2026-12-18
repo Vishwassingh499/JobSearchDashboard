@@ -5,7 +5,7 @@ import { Score } from '../components.jsx'
 const List = ({ title, items, cls }) =>
   items?.length ? (<><h3>{title}</h3><ul className={cls}>{items.map((i, n) => <li key={n}>{i}</li>)}</ul></>) : null
 
-export default function Resume({ notify, refreshStatus }) {
+export default function Resume({ notify, refreshStatus, connectAi }) {
   const [resume, setResume] = useState(undefined)
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
@@ -56,7 +56,7 @@ export default function Resume({ notify, refreshStatus }) {
         <h2>Analysis</h2>
         {!a ? <p className="muted">Nothing to analyse yet.</p> : (
           <>
-            <p>Overall score <Score value={a.score} /> {!a.ai_used && <span className="muted"> (basic checks, add an Anthropic key for deeper AI review)</span>}</p>
+            <p>Overall score <Score value={a.score} /> {!a.ai_used && <span className="muted"> (basic checks. <a onClick={connectAi}>Connect an AI provider</a> for a deeper review)</span>}</p>
             {a.ai_error && <p className="error-text">AI error: {a.ai_error}</p>}
             <List title="Strengths" items={a.strengths} cls="good" />
             <List title="Issues" items={a.issues} cls="bad" />

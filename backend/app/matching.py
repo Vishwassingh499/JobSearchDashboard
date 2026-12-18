@@ -11,6 +11,14 @@ SKILLS = [
     "machine learning", "deep learning", "tensorflow", "pytorch", "pandas", "numpy", "spark", "airflow", "etl", "llm", "nlp",
     "junit", "pytest", "jest", "cypress", "selenium", "playwright", "testing", "tdd",
     "data structures", "algorithms", "system design", "oop", "agile", "scrum", "jira", "figma",
+    # QA
+    "manual testing", "automation testing", "api testing", "postman", "appium", "testng", "cucumber", "bdd", "jmeter", "load testing", "test cases", "regression testing",
+    # analyst / product
+    "excel", "power bi", "tableau", "looker", "data analysis", "data visualization", "statistics", "a/b testing", "product analytics", "mixpanel", "amplitude",
+    "google analytics", "requirements gathering", "user stories", "stakeholder management", "product roadmap", "business analysis", "process mapping", "sdlc", "uml",
+    "confluence", "sas", "vba", "dashboards",
+    # design
+    "wireframing", "prototyping", "user research", "adobe xd", "design systems",
 ]
 
 ALIASES = {"golang": "go", "reactjs": "react", "react.js": "react", "nodejs": "node.js", "node": "node.js", "postgres": "postgresql",
@@ -31,6 +39,7 @@ _STRICT = {
     "rest": re.compile(r"\b(?:REST|RESTful)\b"),
     "testing": re.compile(r"\b(?:unit|automated|integration) testing\b", re.I),
     "express": re.compile(r"\bExpress\.?js\b", re.I),
+    "excel": re.compile(r"\b(?:MS |Microsoft |Google )?Excel\b(?! (?:in|at|with|as|on|by|within|through|when|to|your|the)\b)|\bpivot tables?\b"),
 }
 
 

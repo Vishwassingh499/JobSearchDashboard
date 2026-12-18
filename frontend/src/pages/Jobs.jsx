@@ -9,6 +9,7 @@ export default function Jobs({ notify, status, go }) {
   const [busy, setBusy] = useState('')
   const [minScore, setMinScore] = useState(0)
   const [manual, setManual] = useState(null)
+  const [dirty, setDirty] = useState(false)
 
   const loadJobs = useCallback(() => api(`/jobs?min_score=${minScore}`).then(setJobs), [minScore])
   useEffect(() => { api('/options').then(setOpts); api('/settings').then(setSettings) }, [])
@@ -17,8 +18,13 @@ export default function Jobs({ notify, status, go }) {
   const update = async (patch) => {
     const next = { ...settings, ...patch }
     setSettings(next)
+    setDirty(true)
     await api('/settings', { method: 'PUT', body: patch })
     loadJobs()
+  }
+  const toggleLevel = (level) => {
+    const has = settings.levels.includes(level)
+    update({ levels: has ? settings.levels.filter((l) => l !== level) : [...settings.levels, level] })
   }
 
   const run = async (label, fn) => {
@@ -28,6 +34,7 @@ export default function Jobs({ notify, status, go }) {
 
   const search = () => run('search', async () => {
     const r = await api('/jobs/search', { method: 'POST' })
+    setDirty(false)
     const failed = r.errors.length
     notify(`Fetched ${r.fetched} postings, ${r.found} match your filters` + (failed ? `. ${failed} source(s) failed: ${r.errors[0]}` : ''), failed > 0 && r.fetched === 0)
     await loadJobs()
@@ -57,11 +64,18 @@ export default function Jobs({ notify, status, go }) {
         <Select label="Role" value={settings.role} options={opts.roles} onChange={(v) => update({ role: v })} />
         <Select label="Location" value={settings.location} options={opts.locations} onChange={(v) => update({ location: v })} />
         <Select label="Job source" value={settings.source} options={opts.sources} onChange={(v) => update({ source: v })} />
-        <label className="check">
-          <input type="checkbox" checked={settings.entry_level_only} onChange={(e) => update({ entry_level_only: e.target.checked })} />
-          Entry level only
-        </label>
-        <button onClick={search} disabled={!!busy}>{busy === 'search' ? 'Searching…' : 'Search jobs'}</button>
+        <div className="field"><span>Level <em className="sub">(select one or more)</em></span>
+          <div className="chips">
+            {opts.levels.map((l) => (
+              <label key={l} className={`chip ${settings.levels.includes(l) ? 'on' : ''}`}>
+                <input type="checkbox" checked={settings.levels.includes(l)} onChange={() => toggleLevel(l)} />
+                {l}
+              </label>
+            ))}
+          </div>
+        </div>
+        <button className={dirty ? 'pulse' : ''} onClick={search} disabled={!!busy}>{busy === 'search' ? 'Searching…' : 'Search jobs'}</button>
+        {dirty && <span className="muted hint">Filters changed. Search again to fetch matching postings.</span>}
       </section>
 
       {!status?.has_resume && <div className="callout">Upload your resume to get match scores and tailored drafts.</div>}

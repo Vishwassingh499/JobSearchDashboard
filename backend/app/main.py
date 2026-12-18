@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 from . import ai, db, mailbox, matching, resume as resume_io, sources  # noqa: E402
-from .options import LOCATIONS, ROLES, SOURCES, STATUSES  # noqa: E402
+from .options import LEVELS, LOCATIONS, ROLES, SOURCES, STATUSES  # noqa: E402
 
 app = FastAPI(title="Job Search Dashboard")
 db.init()
@@ -41,14 +41,76 @@ def log_event(c, app_id: int, kind: str, note: str = "", message_id: str | None 
 # ---------- meta ----------
 @app.get("/api/options")
 def options():
-    return {"roles": list(ROLES), "locations": list(LOCATIONS), "sources": SOURCES, "statuses": STATUSES}
+    return {"roles": list(ROLES), "locations": list(LOCATIONS), "sources": SOURCES, "levels": LEVELS, "statuses": STATUSES}
 
 
 @app.get("/api/status")
 def status():
     with db.conn() as c:
         has_resume = latest_resume(c) is not None
-    return {"ai_enabled": ai.available(), "model": ai.MODEL, "gmail_configured": mailbox.configured(), "has_resume": has_resume}
+    return {"ai_enabled": ai.available(), **ai.describe(), "gmail_configured": mailbox.configured(), "gmail_user": mailbox.connected_user(), "has_resume": has_resume}
+
+
+@app.get("/api/ai/providers")
+def ai_providers():
+    return {k: {kk: v[kk] for kk in ("label", "needs_key", "key_url", "base_url", "note")} for k, v in ai.PROVIDERS.items()}
+
+
+class AIModelsRequest(BaseModel):
+    provider: str
+    api_key: str = ""
+    base_url: str = ""
+
+
+class AIConnect(AIModelsRequest):
+    model: str = ""
+
+
+@app.post("/api/ai/models")
+def ai_models(body: AIModelsRequest):
+    try:
+        return ai.list_models(body.provider, body.api_key, body.base_url)
+    except ai.AIError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.post("/api/ai/connect")
+def ai_connect(body: AIConnect):
+    try:
+        ai.connect(body.provider, body.api_key, body.model, body.base_url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except ai.AIError as e:
+        raise HTTPException(502, str(e))
+    return ai.describe()
+
+
+@app.delete("/api/ai")
+def ai_disconnect():
+    ai.disconnect()
+    return {"ok": True}
+
+
+class GmailLogin(BaseModel):
+    email: str
+    app_password: str
+
+
+@app.post("/api/gmail/connect")
+def gmail_connect(body: GmailLogin):
+    try:
+        mailbox.connect(body.email.strip(), body.app_password)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except ConnectionError as e:
+        raise HTTPException(502, str(e))
+    return {"gmail_user": mailbox.connected_user()}
+
+
+@app.delete("/api/gmail")
+def gmail_disconnect():
+    mailbox.disconnect()
+    return {"ok": True}
 
 
 @app.get("/api/settings")
@@ -140,7 +202,7 @@ def list_jobs(min_score: int = 0, show_dismissed: bool = False):
         manual = r["source"] == "Manual"
         if manual or (
             (settings["source"] in ("All sources", r["source"]))
-            and sources.passes_filters(r, settings["role"], settings["location"], settings["entry_level_only"])
+            and sources.passes_filters(r, settings["role"], settings["location"], settings["levels"])
         ):
             r.pop("description")
             out.append(parse_job(r))
@@ -323,7 +385,7 @@ def apply_messages(c, messages: list[dict]) -> int:
 @app.post("/api/mail/sync")
 def sync_mail(days: int = 30):
     if not mailbox.configured():
-        raise HTTPException(400, "Set GMAIL_USER and GMAIL_APP_PASSWORD in backend/.env")
+        raise HTTPException(400, "Connect your Gmail account first")
     try:
         messages = mailbox.fetch_recent(days)
     except Exception as e:

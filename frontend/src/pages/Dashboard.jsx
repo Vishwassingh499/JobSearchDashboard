@@ -4,7 +4,7 @@ import { StatusPill, fmtDate } from '../components.jsx'
 
 const FUNNEL = ['applied', 'acknowledged', 'assessment', 'interview', 'offer', 'rejected']
 
-export default function Dashboard({ notify, status, go }) {
+export default function Dashboard({ notify, status, go, connectGmail }) {
   const [stats, setStats] = useState(null)
   const [apps, setApps] = useState([])
   const [syncing, setSyncing] = useState(false)
@@ -54,7 +54,9 @@ export default function Dashboard({ notify, status, go }) {
       <section className="panel">
         <div className="row">
           <h2>Applications</h2>
-          <button onClick={sync} disabled={syncing}>{syncing ? 'Checking inbox…' : 'Check Gmail for replies'}</button>
+          {status?.gmail_configured
+            ? <button onClick={sync} disabled={syncing}>{syncing ? 'Checking inbox…' : 'Check Gmail for replies'}</button>
+            : <button onClick={connectGmail}>Connect Gmail to track replies</button>}
         </div>
         <table>
           <thead><tr><th>Company</th><th>Role</th><th>Applied</th><th>Status</th><th>Last update</th></tr></thead>
