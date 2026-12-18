@@ -2,7 +2,7 @@
 
 How to set up, run and refresh the Job Search Dashboard on a machine.
 
-**Requirements:** Python 3.10+ and Node 18+.
+**Requirements:** Python 3.10+ and Node 18+. The backend install is large (about 400 MB) because PDF resumes are converted with `pdf2docx` (PyMuPDF, NumPy, OpenCV). If that package can't be installed on a machine, the app still runs; PDF resumes then fall back to plain text and tell you formatting can't be preserved.
 
 ## First-time setup
 

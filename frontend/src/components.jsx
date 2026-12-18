@@ -1,7 +1,7 @@
 import React from 'react'
 
 export const STATUS_LABEL = {
-  draft: 'Draft (needs review)', applied: 'Applied', acknowledged: 'Replied - received',
+  draft: 'Not submitted yet', applied: 'Applied (you confirmed)', acknowledged: 'Replied - received',
   assessment: 'Assessment', interview: 'Interview', offer: 'Offer', rejected: 'Rejected', withdrawn: 'Withdrawn',
 }
 
@@ -21,6 +21,16 @@ export const Select = ({ label, value, options, onChange }) => (
 )
 
 export const fmtDate = (s) => (s ? new Date(s).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '-')
+
+// Triggers a file download without leaving the page or opening a popup.
+export const downloadFile = (url) => {
+  const el = document.createElement('a')
+  el.href = url
+  el.download = ''
+  document.body.appendChild(el)
+  el.click()
+  el.remove()
+}
 
 const SYMBOL = { INR: '₹', USD: '$', EUR: '€', GBP: '£', CAD: 'C$', AUD: 'A$' }
 const trim = (n) => String(Math.round(n * 10) / 10)

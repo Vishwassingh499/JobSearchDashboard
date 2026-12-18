@@ -2,9 +2,9 @@
 import asyncio
 import re
 
-from . import matching
-from .feeds import ATS_FETCHERS, ATS_LABEL, FEED_FETCHERS, make_client, ssl_context, strip_html  # noqa: F401  (re-exported)
-from .options import LEVELS, LOCATIONS, ROLES, UNGATED_ROLES, title_has
+from . import jobapis, matching
+from .feeds import ATS_FETCHERS, ATS_LABEL, FEED_FETCHERS, fetch_adzuna, make_client, ssl_context, strip_html  # noqa: F401  (some re-exported)
+from .options import ADZUNA_WHERE, LEVELS, LOCATIONS, ROLE_SEARCH_TERM, ROLES, UNGATED_ROLES, title_has
 
 INTERN, ENTRY, MID, SENIOR, LEAD = LEVELS
 
@@ -67,6 +67,7 @@ async def discover(settings: dict, resume_text: str | None) -> tuple[list[dict],
     role, location, source, custom = settings["role"], settings["location"], settings["source"], settings.get("custom_title", "")
     want = lambda name: source in ("All sources", name)  # noqa: E731
     sem = asyncio.Semaphore(12)
+    adzuna = jobapis.adzuna()
 
     async def limited(coro):
         async with sem:
@@ -81,9 +82,15 @@ async def discover(settings: dict, resume_text: str | None) -> tuple[list[dict],
         for name, fetch in FEED_FETCHERS.items():
             if want(name):
                 tasks[name] = limited(fetch(client))
+        if adzuna and want("Adzuna"):
+            terms = [t.strip() for t in custom.split(",") if t.strip()][:3] or [ROLE_SEARCH_TERM.get(role, "software engineer")]
+            for term in terms:
+                tasks[f"Adzuna:{term}"] = limited(fetch_adzuna(client, adzuna, term + (" remote" if location == "Remote" else ""), ADZUNA_WHERE.get(location, "")))
         results = await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     jobs, errors, seen, by_source = [], [], set(), {}
+    if source == "Adzuna" and not adzuna:
+        errors.append("Adzuna: not connected. Add your free Adzuna key under Companies.")
     for name, res in zip(tasks, results):
         if isinstance(res, Exception):
             errors.append(f"{name}: {type(res).__name__} {str(res)[:80]}")

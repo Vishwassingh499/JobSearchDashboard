@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { api } from '../api.js'
-import { Salary, Score, StatusPill, fmtDate } from '../components.jsx'
+import { Salary, Score, StatusPill, downloadFile, fmtDate } from '../components.jsx'
 import PrepDialog from './PrepDialog.jsx'
 
 const MANUAL_STATUSES = ['applied', 'acknowledged', 'assessment', 'interview', 'offer', 'rejected', 'withdrawn']
@@ -28,15 +28,19 @@ export default function Applications({ notify, connectAi }) {
           </label>
         </div>
         <table>
-          <thead><tr><th>Match</th><th>Company</th><th>Role</th><th>Status</th><th>Applied</th></tr></thead>
+          <thead><tr><th>Match</th><th>Company</th><th>Role</th><th>Status</th><th>Applied</th><th>Links</th></tr></thead>
           <tbody>
             {shown.map((a) => (
               <tr key={a.id} className="clickable" onClick={() => setOpen(a.id)}>
                 <td><Score value={a.suggestions.match_score ?? a.match_score} /></td>
                 <td>{a.company}</td><td>{a.title}</td><td><StatusPill status={a.status} /></td><td>{fmtDate(a.applied_at)}</td>
+                <td className="nowrap" onClick={(e) => e.stopPropagation()}>
+                  <a href={a.url} target="_blank" rel="noreferrer">Application page ↗</a><br />
+                  <a onClick={() => downloadFile(`/api/applications/${a.id}/resume.docx`)}>Download resume</a>
+                </td>
               </tr>
             ))}
-            {!shown.length && <tr><td colSpan="5" className="muted">Nothing here yet.</td></tr>}
+            {!shown.length && <tr><td colSpan="6" className="muted">Nothing here yet.</td></tr>}
           </tbody>
         </table>
       </section>
@@ -50,27 +54,27 @@ function Detail({ id, notify, connectAi, onClose }) {
   const [a, setA] = useState(null)
   const [resume, setResume] = useState('')
   const [cover, setCover] = useState('')
+  const [edits, setEdits] = useState(null)
+  const [notes, setNotes] = useState('')
+  const [review, setReview] = useState(false)
   const [busy, setBusy] = useState(false)
 
-  const apply = (data) => { setA(data); setResume(data.tailored_resume || ''); setCover(data.cover_note || '') }
+  const apply = (data) => { setA(data); setResume(data.tailored_resume || ''); setCover(data.cover_note || ''); setEdits(data.edits); setNotes(data.notes || '') }
   useEffect(() => { api(`/applications/${id}`).then(apply) }, [id])
 
   if (!a) return null
   const isDraft = a.status === 'draft'
   const s = a.suggestions
+  const patchEdit = (eid, patch) => setEdits((list) => list.map((e) => (e.id === eid ? { ...e, ...patch } : e)))
 
-  const save = () => api(`/applications/${id}`, { method: 'PUT', body: { tailored_resume: resume, cover_note: cover } })
-  const approve = async () => {
-    setBusy(true)
-    try {
-      await save()
-      const r = await api(`/applications/${id}/approve`, { method: 'POST' })
-      window.open(r.resume_url, '_blank')
-      window.open(r.apply_url, '_blank')
-      notify('Marked as applied. Attach the downloaded resume on the company page and submit.')
-      apply(await api(`/applications/${id}`))
-    } catch (e) { notify(e.message, true) } finally { setBusy(false) }
-  }
+  const save = () => api(`/applications/${id}`, {
+    method: 'PUT',
+    body: edits === null
+      ? { tailored_resume: resume, cover_note: cover }
+      : { cover_note: cover, edits: edits.map(({ id: eid, new: text, accepted }) => ({ id: eid, new: text, accepted })) },
+  })
+  const download = async () => { await save(); downloadFile(`/api/applications/${id}/resume.docx`) }
+  const saveNotes = async () => { apply(await api(`/applications/${id}`, { method: 'PUT', body: { notes } })); notify('Saved') }
   const setStatus = async (status) => apply(await api(`/applications/${id}/status`, { method: 'POST', body: { status } }))
   const remove = async () => {
     if (!confirm('Delete this application?')) return
@@ -84,24 +88,75 @@ function Detail({ id, notify, connectAi, onClose }) {
           <h2>{a.title} <small className="muted">@ {a.company}</small></h2>
           <button className="link" onClick={onClose}>Close ✕</button>
         </div>
-        <p><StatusPill status={a.status} /> <a href={a.url} target="_blank" rel="noreferrer">Open job posting ↗</a> {s.match_score != null && <>Match <Score value={s.match_score} /></>}
+        <p><StatusPill status={a.status} /> <a href={a.url} target="_blank" rel="noreferrer">Application page ↗</a> {s.match_score != null && <>Match <Score value={s.match_score} /></>}
           {a.salary && <> &nbsp;Salary: <Salary salary={a.salary} /></>} &nbsp;<button className="secondary" onClick={() => setPrepOpen(true)}>Interview prep</button></p>
+        {isDraft ? (
+          <p className="muted small">Not submitted yet. Applications are submitted on the company's own website. This dashboard can't do that for you or see it happen, so you confirm it here once you have.</p>
+        ) : (
+          <div className="callout">
+            <b>Submitted</b> on {fmtDate(a.applied_at)} (confirmed by you).{' '}
+            <a href={a.url} target="_blank" rel="noreferrer">Application page ↗</a>{' · '}
+            <a href={`https://mail.google.com/mail/u/0/#search/${encodeURIComponent(`"${a.company}" application`)}`} target="_blank" rel="noreferrer">Look for the confirmation email in Gmail ↗</a>
+            <p className="muted small">Companies usually email a confirmation within minutes. If Gmail is connected, "Check Gmail for replies" on the Dashboard records it automatically and marks the status "Replied".</p>
+            <label className="field"><span>Confirmation notes (reference number, confirmation link, email subject)</span>
+              <textarea rows="2" value={notes} onChange={(e) => setNotes(e.target.value)} />
+            </label>
+            <button className="secondary" disabled={notes === (a.notes || '')} onClick={saveNotes}>Save notes</button>
+          </div>
+        )}
         {prepOpen && <PrepDialog jobId={a.job_id} notify={notify} connectAi={connectAi} onClose={() => setPrepOpen(false)} />}
-        {!s.ai_used && <p className="muted">Basic mode: your content is not rewritten. Connect an AI provider (AI badge, top right) for tailoring. {s.ai_error && <span className="error-text">({s.ai_error})</span>}</p>}
+        {review && <ReviewDialog a={a} id={id} save={save} notify={notify} accepted={edits ? edits.filter((e) => e.accepted).length : null} total={edits ? edits.length : null}
+          onClose={() => setReview(false)} onDone={async () => { setReview(false); apply(await api(`/applications/${id}`)) }} />}
+        {!s.ai_used && !s.tracked_only && <p className="muted">Basic mode: your content is not rewritten. Connect an AI provider (AI badge, top right) for tailoring. {s.ai_error && <span className="error-text">({s.ai_error})</span>}</p>}
 
         <div className="two-col">
           <div>
-            <h3>Tailored resume {isDraft ? '(editable)' : ''}</h3>
-            <textarea className="editor" rows="22" value={resume} readOnly={!isDraft} onChange={(e) => setResume(e.target.value)} />
-            <h3>Cover note</h3>
-            <textarea rows="5" value={cover} readOnly={!isDraft} onChange={(e) => setCover(e.target.value)} />
+            {s.tracked_only ? (
+              <p className="muted">You applied yourself on the original site, so no resume was tailored here. This entry is for tracking: statuses, notes and replies.</p>
+            ) : edits === null ? (
+              <>
+                <h3>Tailored resume {isDraft ? '(editable)' : ''}</h3>
+                <textarea className="editor" rows="22" value={resume} readOnly={!isDraft} onChange={(e) => setResume(e.target.value)} />
+              </>
+            ) : (
+              <>
+                <h3>Proposed edits ({edits.filter((e) => e.accepted).length} of {edits.length} selected)</h3>
+                <p className="muted small">
+                  Your resume's formatting is untouched: fonts, bold text, bullets, spacing and layout stay exactly as in your file. Only the wording of the lines below changes.
+                  {a.format_kind === 'pdf' && ' Your PDF was converted to Word for editing, so check the downloaded file before sending.'}
+                </p>
+                {s.dropped_edits > 0 && <p className="muted small">{s.dropped_edits} suggested rewrite(s) were blocked because they would change your layout or add facts that are not on your resume.</p>}
+                {!edits.length && <p className="muted">No rewrites proposed. Your resume will be sent exactly as you uploaded it.</p>}
+                {edits.map((e) => (
+                  <div key={e.id} className={`edit-card ${e.accepted ? '' : 'off'}`}>
+                    <label className="check">
+                      <input type="checkbox" checked={e.accepted} disabled={!isDraft} onChange={(ev) => patchEdit(e.id, { accepted: ev.target.checked })} />
+                      <b>{e.section || 'Resume'}</b>
+                    </label>
+                    <div className="old">{e.old}</div>
+                    <textarea rows="2" value={e.new} readOnly={!isDraft} onChange={(ev) => patchEdit(e.id, { new: ev.target.value })} />
+                    {e.reason && <small className="muted">{e.reason}</small>}
+                  </div>
+                ))}
+              </>
+            )}
+            {!s.tracked_only && (
+              <>
+                <h3>Cover note</h3>
+                <textarea rows="5" value={cover} readOnly={!isDraft} onChange={(e) => setCover(e.target.value)} />
+              </>
+            )}
           </div>
           <div>
-            <h3>What changed</h3>
-            <ul>{(s.changes || []).map((c, i) => <li key={i}><b>{c.section}:</b> {c.change}<br /><small className="muted">{c.reason}</small></li>)}
-              {!s.changes?.length && <li className="muted">No changes</li>}</ul>
-            <h3>Suggestions for you</h3>
-            <ul>{(s.suggestions || []).map((t, i) => <li key={i}>{t}</li>)}</ul>
+            {edits === null && !s.tracked_only && (
+              <>
+                <h3>What changed</h3>
+                <ul>{(s.changes || []).map((c, i) => <li key={i}><b>{c.section}:</b> {c.change}<br /><small className="muted">{c.reason}</small></li>)}
+                  {!s.changes?.length && <li className="muted">No changes</li>}</ul>
+              </>
+            )}
+            {!s.tracked_only && <><h3>Suggestions for you</h3>
+              <ul>{(s.suggestions || []).map((t, i) => <li key={i}>{t}</li>)}</ul></>}
             {!!s.missing_skills?.length && <><h3>Skills the job wants that your resume lacks</h3>
               <div>{s.missing_skills.map((m) => <span key={m} className="tag miss">{m}</span>)}</div></>}
             <h3>History</h3>
@@ -112,8 +167,9 @@ function Detail({ id, notify, connectAi, onClose }) {
         <div className="row gap footer">
           {isDraft ? (
             <>
-              <button disabled={busy} onClick={approve}>{busy ? 'Working…' : 'Approve & apply'}</button>
+              <button disabled={busy} onClick={() => save().then(() => setReview(true))}>Review &amp; apply…</button>
               <button className="secondary" disabled={busy} onClick={() => save().then(() => notify('Saved'))}>Save draft</button>
+              <button className="secondary" disabled={busy} onClick={download}>Download resume to check (.docx)</button>
             </>
           ) : (
             <>
@@ -127,6 +183,65 @@ function Detail({ id, notify, connectAi, onClose }) {
           )}
           <button className="danger" onClick={remove}>Delete</button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+// The three steps of applying. Nothing is marked as applied until the user says they submitted it on the company's site.
+function ReviewDialog({ a, id, save, notify, accepted, total, onClose, onDone }) {
+  const [downloaded, setDownloaded] = useState(false)
+  const [checked, setChecked] = useState(false)
+  const [opened, setOpened] = useState(false)
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const download = async () => {
+    await save()
+    downloadFile(`/api/applications/${id}/resume.docx`)
+    setDownloaded(true)
+  }
+  const openPage = () => {
+    window.open(a.url, '_blank', 'noopener')
+    api(`/applications/${id}/start`, { method: 'POST' }).catch(() => {})
+    setOpened(true)
+  }
+  const submitted = async () => {
+    setBusy(true)
+    try {
+      await api(`/applications/${id}/approve`, { method: 'POST', body: { note } })
+      notify('Marked as applied. Watch your email for a confirmation from the company.')
+      onDone()
+    } catch (e) { notify(e.message, true); setBusy(false) }
+  }
+
+  return (
+    <div className="modal" onClick={onClose}>
+      <div className="dialog" onClick={(e) => e.stopPropagation()}>
+        <div className="row">
+          <h2>Apply to {a.company}</h2>
+          <button className="link" onClick={onClose}>Close ✕</button>
+        </div>
+        <p className="muted small">Three steps. The application is submitted on the company's own website by you; this dashboard can't submit it or see it happen, so it only records "Applied" after you confirm below.</p>
+
+        <h3>1. Download and check your resume</h3>
+        <p className="small">{total === null ? 'Your tailored resume as a Word file.' : `Your original resume with ${accepted} of ${total} proposed edits applied; the formatting is untouched.`}</p>
+        <button className="secondary" onClick={download}>{downloaded ? 'Download again' : 'Download resume (.docx)'}</button>
+        <label className="check" style={{ marginTop: 8 }}>
+          <input type="checkbox" checked={checked} disabled={!downloaded} onChange={(e) => setChecked(e.target.checked)} />
+          I opened it and checked the wording and formatting
+        </label>
+
+        <h3>2. Submit on the company's website</h3>
+        <button disabled={!checked} onClick={openPage}>{opened ? 'Open the application page again ↗' : 'Open the application page ↗'}</button>
+        <p className="muted small">Attach the file you just downloaded and submit the form. Keep any confirmation page or reference number.</p>
+
+        <h3>3. Confirm it's submitted</h3>
+        <label className="field"><span>Confirmation (optional: reference number, confirmation link or email subject)</span>
+          <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. Application #48213" />
+        </label>
+        <button disabled={!opened || busy} onClick={submitted}>{busy ? 'Saving…' : "I've submitted it"}</button>
+        <p className="muted small">The company's confirmation email is your proof. With Gmail connected, "Check Gmail for replies" finds it automatically.</p>
       </div>
     </div>
   )

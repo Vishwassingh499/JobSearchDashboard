@@ -63,7 +63,7 @@ export default function Dashboard({ notify, status, go, connectGmail }) {
           <tbody>
             {apps.map((a) => (
               <tr key={a.id} onClick={() => go('Applications')} className="clickable">
-                <td>{a.company}</td><td>{a.title}</td><td>{fmtDate(a.applied_at)}</td>
+                <td>{a.company}</td><td onClick={(e) => e.stopPropagation()}><a href={a.url} target="_blank" rel="noreferrer">{a.title} ↗</a></td><td>{fmtDate(a.applied_at)}</td>
                 <td><StatusPill status={a.status} /></td>
                 <td>{a.events.length ? `${a.events[a.events.length - 1].note}` : ''}</td>
               </tr>

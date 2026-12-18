@@ -250,6 +250,56 @@ FEED_FETCHERS = {
     "Jobicy": fetch_jobicy, "We Work Remotely": fetch_wwr, "Arbeitnow": fetch_arbeitnow,
 }
 
+# ---- Adzuna: an aggregator of listings from many job sites (free API key) -------------------------------------
+ADZUNA_COUNTRIES = {"in": ("India", "INR"), "gb": ("United Kingdom", "GBP"), "us": ("United States", "USD"), "ca": ("Canada", "CAD"), "au": ("Australia", "AUD")}
+
+
+class AdzunaError(Exception):
+    pass
+
+
+def _adzuna_params(creds: dict, **extra) -> dict:
+    return {"app_id": creds["app_id"], "app_key": creds["app_key"], "content-type": "application/json", **extra}
+
+
+async def probe_adzuna(client: httpx.AsyncClient, creds: dict) -> int:
+    """Checks the keys with a one-result search. Returns the number of matching listings."""
+    try:
+        r = await client.get(f"https://api.adzuna.com/v1/api/jobs/{creds.get('country', 'in')}/search/1", params=_adzuna_params(creds, results_per_page=1, what="engineer"))
+    except httpx.HTTPError as e:
+        raise AdzunaError(f"Could not reach Adzuna ({type(e).__name__}).")
+    if r.status_code in (401, 403):
+        raise AdzunaError("Adzuna rejected these keys. Check the App ID and App Key from your Adzuna account.")
+    if r.status_code != 200:
+        raise AdzunaError(f"Adzuna returned an error ({r.status_code}).")
+    return int(r.json().get("count") or 0)
+
+
+async def fetch_adzuna(client: httpx.AsyncClient, creds: dict, what: str, where: str = "", pages: int = 3) -> list[dict]:
+    country = creds.get("country", "in")
+    currency = ADZUNA_COUNTRIES.get(country, ("", "USD"))[1]
+    clean = lambda s: (s or "").replace("**", "").strip()  # noqa: E731  (Adzuna wraps matched words in **)
+    out = []
+    for page in range(1, pages + 1):
+        params = _adzuna_params(creds, results_per_page=50, what=what, **({"where": where} if where else {}))
+        r = await client.get(f"https://api.adzuna.com/v1/api/jobs/{country}/search/{page}", params=params)
+        if r.status_code in (401, 403):
+            raise AdzunaError("Adzuna rejected the saved keys")
+        if r.status_code != 200:
+            break
+        results = r.json().get("results") or []
+        for j in results:
+            predicted = str(j.get("salary_is_predicted", "0")) not in ("0", "False", "false", "")
+            pay = "" if predicted else salary_line(j.get("salary_min"), j.get("salary_max"), currency)  # predicted figures are Adzuna's guess, not a posted salary
+            out.append({
+                "source": "Adzuna", "external_id": str(j.get("id")), "company": clean((j.get("company") or {}).get("display_name")) or "Unknown company",
+                "title": clean(j.get("title")), "location": clean((j.get("location") or {}).get("display_name")), "url": j.get("redirect_url", ""),
+                "description": pay + clean(j.get("description")), "posted_at": j.get("created", ""),
+            })
+        if len(results) < 50:
+            break
+    return out
+
 
 # ---- adding a company by link or name ---------------------------------------------------------------------------
 _SLUG = r"([A-Za-z0-9][\w.-]{0,60})"

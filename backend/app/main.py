@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,11 +11,12 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 from fastapi import FastAPI, File, HTTPException, UploadFile  # noqa: E402
+from fastapi.concurrency import run_in_threadpool  # noqa: E402
 from fastapi.responses import Response  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
-from . import ai, db, feeds, mailbox, matching, prep, resume as resume_io, salary, sources  # noqa: E402
+from . import ai, db, docx_edit, feeds, jobapis, linkimport, mailbox, matching, prep, resume as resume_io, salary, sources  # noqa: E402
 from .options import LEVELS, LOCATIONS, ROLES, ROLE_SEARCH_TERM, SOURCE_LINKS, SOURCES, STATUSES  # noqa: E402
 
 app = FastAPI(title="Job Search Dashboard")
@@ -127,6 +129,39 @@ def put_settings(values: dict):
     return db.get_settings()
 
 
+class AdzunaKeys(BaseModel):
+    app_id: str
+    app_key: str
+    country: str = "in"
+
+
+@app.get("/api/job-apis")
+def job_apis():
+    a = jobapis.adzuna()
+    return {"adzuna": {"connected": bool(a), "country": a["country"] if a else None}, "countries": {k: v[0] for k, v in feeds.ADZUNA_COUNTRIES.items()}}
+
+
+@app.post("/api/job-apis/adzuna")
+async def connect_adzuna(body: AdzunaKeys):
+    """Verifies the free Adzuna keys with a one-result search, then saves them on this computer."""
+    if body.country not in feeds.ADZUNA_COUNTRIES or not body.app_id.strip() or not body.app_key.strip():
+        raise HTTPException(400, "Enter your Adzuna App ID and App Key, and choose a country.")
+    creds = {"app_id": body.app_id.strip(), "app_key": body.app_key.strip(), "country": body.country}
+    async with feeds.make_client() as client:
+        try:
+            await feeds.probe_adzuna(client, creds)
+        except feeds.AdzunaError as e:
+            raise HTTPException(400, str(e))
+    jobapis.save_adzuna(**creds)
+    return {"connected": True}
+
+
+@app.delete("/api/job-apis/adzuna")
+def disconnect_adzuna():
+    jobapis.clear_adzuna()
+    return {"connected": False}
+
+
 # ---------- company job boards ----------
 class SourceAdd(BaseModel):
     text: str
@@ -166,13 +201,17 @@ def remove_source(ats: str, slug: str):
 # ---------- resume ----------
 @app.post("/api/resume")
 async def upload_resume(file: UploadFile = File(...)):
+    data = await file.read()
+    name = file.filename or ""
     try:
-        text = resume_io.extract_text(file.filename or "", await file.read())
+        text = resume_io.extract_text(name, data)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    base, kind, note = await run_in_threadpool(resume_io.prepare_base, name, data)
     analysis = ai.analyze_resume(text)
     with db.conn() as c:
-        c.execute("INSERT INTO resume(filename, text, analysis) VALUES (?,?,?)", (file.filename, text, json.dumps(analysis)))
+        c.execute("INSERT INTO resume(filename, original_name, text, analysis, base_docx, format_kind, format_note) VALUES (?,?,?,?,?,?,?)",
+                  (name, name, text, json.dumps(analysis), base, kind, note))
     return get_resume()
 
 
@@ -183,6 +222,8 @@ def get_resume():
     if not r:
         return None
     r["analysis"] = json.loads(r["analysis"] or "{}")
+    r.pop("base_docx", None)
+    r["format_kind"] = r.get("format_kind") or "text"
     return r
 
 
@@ -206,6 +247,8 @@ def edit_resume(body: ResumeText):
         r = latest_resume(c)
         if not r:
             raise HTTPException(400, "Upload a resume first")
+        if r.get("format_kind") in ("docx", "pdf"):
+            raise HTTPException(400, "Edit your Word or PDF file and upload it again, so the text and the formatting stay in sync.")
         c.execute("UPDATE resume SET text=? WHERE id=?", (body.text, r["id"]))
     return get_resume()
 
@@ -255,6 +298,19 @@ class ManualJob(BaseModel):
     url: str
     location: str = ""
     description: str = ""
+
+
+class LinkRequest(BaseModel):
+    url: str
+
+
+@app.post("/api/jobs/from-link")
+async def job_from_link(body: LinkRequest):
+    """Reads a pasted job link to pre-fill the add-job form (nothing is saved). Big job sites that forbid automated access are refused."""
+    try:
+        return await linkimport.fetch_job(body.url)
+    except linkimport.LinkError as e:
+        raise HTTPException(422, str(e))
 
 
 @app.post("/api/jobs/manual")
@@ -307,12 +363,20 @@ def _prepare(c, job_id: int) -> int:
     r = latest_resume(c)
     if not job or not r:
         raise HTTPException(400, "Job not found or no resume uploaded")
-    t = ai.tailor_resume(r["text"], dict(job))
+    if r.get("base_docx"):
+        # Format-preserving path: propose line edits against the original document; the file itself is never rebuilt.
+        t = ai.tailor_docx(docx_edit.units(docx_edit.load(r["base_docx"])), r["text"], dict(job))
+        stored_text, edits = r["text"], json.dumps(t["edits"])
+    else:
+        t = ai.tailor_resume(r["text"], dict(job))
+        stored_text, edits = t["tailored_resume"], None
     cur = c.execute(
-        "INSERT INTO applications(job_id, status, tailored_resume, suggestions, cover_note) VALUES (?,?,?,?,?)",
-        (job_id, "draft", t["tailored_resume"], json.dumps({k: t.get(k) for k in ("changes", "suggestions", "match_score", "missing_skills", "ai_used", "ai_error")}), t.get("cover_note", "")),
+        "INSERT INTO applications(job_id, status, tailored_resume, suggestions, cover_note, edits, resume_id) VALUES (?,?,?,?,?,?,?)",
+        (job_id, "draft", stored_text, json.dumps({k: t.get(k) for k in ("changes", "suggestions", "match_score", "missing_skills", "ai_used", "ai_error", "dropped_edits")}),
+         t.get("cover_note", ""), edits, r["id"]),
     )
-    log_event(c, cur.lastrowid, "draft", "Tailored resume prepared" + ("" if t.get("ai_used") else " (heuristic mode, no AI key)"))
+    note = "Tailored resume prepared" if edits is None else f"{len(t['edits'])} line edit(s) proposed; your resume's formatting is untouched"
+    log_event(c, cur.lastrowid, "draft", note + ("" if t.get("ai_used") or edits is not None else " (heuristic mode, no AI key)"))
     return cur.lastrowid
 
 
@@ -335,11 +399,13 @@ def prepare_bulk(limit: int = 10):
 
 
 def _application(c, app_id: int) -> dict:
-    row = c.execute("""SELECT a.*, j.company, j.title, j.location, j.url, j.source, j.match_score, j.description AS job_description
+    row = c.execute("""SELECT a.*, j.company, j.title, j.location, j.url, j.source, j.match_score, j.description AS job_description,
+                              (SELECT format_kind FROM resume WHERE id = a.resume_id) AS format_kind
                        FROM applications a JOIN jobs j ON j.id = a.job_id WHERE a.id=?""", (app_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Application not found")
     d = dict(row)
+    d["edits"] = json.loads(d["edits"]) if d.get("edits") is not None else None  # None = text-only resume, [] = formatted resume with no proposed edits
     description = d.pop("job_description") or ""
     d["salary"] = salary.for_job({"title": d["title"], "location": d["location"], "description": description}, sources.job_level(d["title"], description))
     d["suggestions"] = json.loads(d["suggestions"] or "{}")
@@ -365,29 +431,82 @@ def get_application(app_id: int):
         return _application(c, app_id)
 
 
+class EditPatch(BaseModel):
+    id: int
+    new: str | None = None
+    accepted: bool | None = None
+
+
 class AppEdit(BaseModel):
     tailored_resume: str | None = None
     cover_note: str | None = None
     notes: str | None = None
+    edits: list[EditPatch] | None = None
 
 
 @app.put("/api/applications/{app_id}")
 def edit_application(app_id: int, body: AppEdit):
     with db.conn() as c:
-        for field, value in body.model_dump(exclude_none=True).items():
+        fields = body.model_dump(exclude_none=True, exclude={"edits"})
+        for field, value in fields.items():
             c.execute(f"UPDATE applications SET {field}=?, updated_at=? WHERE id=?", (value, now(), app_id))
+        if body.edits is not None:
+            stored = _application(c, app_id)["edits"] or []
+            patches = {p.id: p for p in body.edits}
+            for e in stored:
+                p = patches.get(e["id"])
+                if p:
+                    e["new"] = e["new"] if p.new is None else p.new
+                    e["accepted"] = e["accepted"] if p.accepted is None else p.accepted
+            c.execute("UPDATE applications SET edits=?, updated_at=? WHERE id=?", (json.dumps(stored), now(), app_id))
         return _application(c, app_id)
 
 
-@app.post("/api/applications/{app_id}/approve")
-def approve(app_id: int):
-    """Marks the draft as applied after you've reviewed it; returns the apply link and resume download."""
+class Submitted(BaseModel):
+    note: str = ""
+
+
+@app.post("/api/applications/track/{job_id}")
+def track_applied(job_id: int, body: Submitted = Submitted()):
+    """For jobs you apply to yourself on the original site: records it as applied (no tailoring), so it still shows up in your tracker."""
+    with db.conn() as c:
+        if c.execute("SELECT 1 FROM applications WHERE job_id=?", (job_id,)).fetchone():
+            raise HTTPException(400, "This job is already in your applications")
+        if not c.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone():
+            raise HTTPException(404, "Job not found")
+        r = latest_resume(c)
+        note = body.note.strip()
+        cur = c.execute(
+            "INSERT INTO applications(job_id, status, tailored_resume, suggestions, cover_note, edits, resume_id, applied_at, notes) VALUES (?,?,?,?,?,?,?,?,?)",
+            (job_id, "applied", r["text"] if r else "", json.dumps({"tracked_only": True, "ai_used": False, "changes": [], "suggestions": [], "missing_skills": []}), "",
+             "[]" if r and r.get("base_docx") else None, r["id"] if r else None, now(), f"Confirmation: {note}" if note else ""),
+        )
+        log_event(c, cur.lastrowid, "applied", "You applied yourself on the original site and are tracking it here" + (f" ({note[:120]})" if note else ""))
+        return {"id": cur.lastrowid}
+
+
+@app.post("/api/applications/{app_id}/start")
+def start_application(app_id: int):
+    """Step 1: you download the resume and open the company's page. Nothing is marked as applied yet."""
     with db.conn() as c:
         a = _application(c, app_id)
         if a["status"] != "draft":
-            raise HTTPException(400, "Only drafts can be approved")
-        c.execute("UPDATE applications SET status='applied', applied_at=?, updated_at=? WHERE id=?", (now(), now(), app_id))
-        log_event(c, app_id, "applied", "Approved and submitted via company application page")
+            raise HTTPException(400, "This application was already submitted")
+        log_event(c, app_id, "opened", "Opened the company's application page to submit it yourself")
+        return {"apply_url": a["url"], "resume_url": f"/api/applications/{app_id}/resume.docx"}
+
+
+@app.post("/api/applications/{app_id}/approve")
+def approve(app_id: int, body: Submitted = Submitted()):
+    """Step 2: you confirm you submitted it on the company's site. The dashboard can't see or perform the submission itself."""
+    with db.conn() as c:
+        a = _application(c, app_id)
+        if a["status"] != "draft":
+            raise HTTPException(400, "This application was already marked as submitted")
+        note = body.note.strip()
+        notes = (a.get("notes") or "") + (("\n" if a.get("notes") else "") + f"Confirmation: {note}" if note else "")
+        c.execute("UPDATE applications SET status='applied', applied_at=?, updated_at=?, notes=? WHERE id=?", (now(), now(), notes, app_id))
+        log_event(c, app_id, "applied", "You confirmed this was submitted on the company's site" + (f" ({note[:120]})" if note else ""))
         return {"apply_url": a["url"], "resume_url": f"/api/applications/{app_id}/resume.docx"}
 
 
@@ -417,10 +536,19 @@ def delete_application(app_id: int):
 
 @app.get("/api/applications/{app_id}/resume.docx")
 def download_resume(app_id: int):
+    """The resume as a Word file. For formatted resumes this is the ORIGINAL document with only the accepted line edits applied."""
     with db.conn() as c:
         a = _application(c, app_id)
-    name = f"resume-{a['company']}-{a['title']}".replace(" ", "_").replace("/", "-")[:80]
-    return Response(resume_io.to_docx(a["tailored_resume"]), media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        base = c.execute("SELECT base_docx, original_name FROM resume WHERE id=?", (a["resume_id"],)).fetchone() if a.get("resume_id") else None
+    safe = lambda s: re.sub(r"[^\w-]+", "_", s).strip("_")[:60]  # noqa: E731
+    if a["edits"] is not None and base and base["base_docx"]:
+        data = docx_edit.apply_edits(base["base_docx"], a["edits"])
+        stem = safe(Path(base["original_name"] or "resume").stem) or "resume"
+        name = f"{stem}-{safe(a['company'])}"
+    else:
+        data = resume_io.to_docx(a["tailored_resume"])
+        name = f"resume-{safe(a['company'])}-{safe(a['title'])}"
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     headers={"Content-Disposition": f'attachment; filename="{name}.docx"'})
 
 

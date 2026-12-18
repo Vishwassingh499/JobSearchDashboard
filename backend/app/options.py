@@ -80,14 +80,18 @@ LOCATIONS = {
 }
 
 COMPANY_BOARD_SOURCES = ["Greenhouse", "Lever", "Ashby"]
-SOURCES = ["All sources", *COMPANY_BOARD_SOURCES, "Remotive", "RemoteOK", "Himalayas", "Jobicy", "We Work Remotely", "Arbeitnow"]
+SOURCES = ["All sources", *COMPANY_BOARD_SOURCES, "Remotive", "RemoteOK", "Himalayas", "Jobicy", "We Work Remotely", "Arbeitnow", "Adzuna"]
 
-# Credit and link back to each source (RemoteOK and Jobicy require it in their terms).
+# Credit and link back to each source (RemoteOK, Jobicy and Adzuna require it in their terms).
 SOURCE_LINKS = {
     "Greenhouse": "https://www.greenhouse.com/", "Lever": "https://www.lever.co/", "Ashby": "https://www.ashbyhq.com/",
     "Remotive": "https://remotive.com/", "RemoteOK": "https://remoteok.com/", "Himalayas": "https://himalayas.app/",
     "Jobicy": "https://jobicy.com/", "We Work Remotely": "https://weworkremotely.com/", "Arbeitnow": "https://www.arbeitnow.com/",
+    "Adzuna": "https://www.adzuna.com/",
 }
+
+# Adzuna's "where" for each location choice (blank = whole country).
+ADZUNA_WHERE = {"Bangalore": "bangalore", "Hyderabad": "hyderabad", "Pune": "pune", "Chennai": "chennai", "Mumbai": "mumbai", "Delhi NCR": "delhi"}
 
 LEVELS = ["Intern / Trainee", "Entry level (SDE 1)", "Mid level (SDE 2)", "Senior (SDE 3)", "Lead / Staff / Principal"]
 

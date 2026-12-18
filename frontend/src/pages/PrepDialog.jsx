@@ -71,6 +71,7 @@ export default function PrepDialog({ jobId, onClose, notify, connectAi }) {
                 {prep.salary && <> &nbsp;Salary: <Salary salary={prep.salary} /></>}
               </div>
               <div className="row gap">
+                {prep.job.url && <a className="button secondary" href={prep.job.url} target="_blank" rel="noreferrer noopener">Apply on site ↗</a>}
                 <button className="secondary" onClick={download}>Download .md</button>
                 <button className="secondary" disabled={busy} onClick={() => load(true)}>{busy ? 'Rebuilding…' : 'Rebuild'}</button>
               </div>

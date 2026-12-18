@@ -229,6 +229,83 @@ def analyze_resume(text: str) -> dict:
         return base
 
 
+DOCX_TAILOR_SYSTEM = """You tailor an entry-level software developer's resume to one job posting by rewording individual lines IN PLACE.
+The resume's formatting must not change, so:
+- You may only rewrite lines that have an id in square brackets. Never add, remove, merge, split or reorder lines. Lines marked [locked] must not be touched.
+- Keep each rewritten line about the same length (within 15%) and keep any leading bullet character and every <TAB> token exactly as it appears: <TAB> marks a tab stop in the layout.
+- Rewrite only where it helps for this job (at most 12 lines): lead with the most relevant real experience, mirror the posting's terminology where the candidate genuinely did that work,
+  tighten weak wording, and reorder items inside a skills line.
+STRICT RULES: never invent employers, titles, dates, degrees, skills, tools, numbers or metrics that are not already in the resume.
+Return ONLY JSON: {"edits": [{"id": int, "text": str, "reason": str}], "suggestions": [str] (things the candidate could genuinely learn or add; they are not applied automatically),
+"match_score": 0-100, "missing_skills": [str], "cover_note": str (max 120 words, honest, specific)}"""
+
+_NUMBER = re.compile(r"\d[\d,.]*[%kKmM+]?")
+
+
+def vet_edits(units: list[dict], raw: list, resume_text: str) -> tuple[list[dict], int]:
+    """Keep only edits that cannot damage the resume: right line, same layout footprint, and no skills or numbers the resume doesn't already have."""
+    by_id = {u["id"]: u for u in units}
+    known = resume_text + "\n" + "\n".join(u["text"] for u in units)
+    known_skills, known_numbers = matching.extract_skills(known), set(_NUMBER.findall(known))
+    kept, dropped, seen = [], 0, set()
+    for e in raw[:25] if isinstance(raw, list) else []:
+        try:
+            uid, new = int(e["id"]), str(e["text"]).replace("\r", "").replace("\n", " ").replace("<TAB>", "\t")
+        except (KeyError, TypeError, ValueError):
+            dropped += 1
+            continue
+        u = by_id.get(uid)
+        if not u or not u["editable"] or uid in seen:
+            dropped += 1
+            continue
+        old = u["text"]
+        prefix = re.match(r"^[^\w(]*", old).group(0)  # bullet marker and indent are part of the layout
+        if prefix and not new.startswith(prefix):
+            new = prefix + re.sub(r"^[^\w(]*", "", new)
+        new = new.rstrip() + old[len(old.rstrip()):]
+        if new.strip() == old.strip():
+            continue
+        old_len, new_len = len(old.strip()), len(new.strip())
+        if new_len > old_len * 1.15 + 8 or new_len < old_len * 0.6 or old.count("\t") != new.count("\t"):
+            dropped += 1  # would reflow the page
+            continue
+        if matching.extract_skills(new) - known_skills or set(_NUMBER.findall(new)) - known_numbers:
+            dropped += 1  # adds a skill or figure that is not on the resume
+            continue
+        seen.add(uid)
+        kept.append({"id": uid, "old": old, "new": new, "reason": str(e.get("reason", "")).strip()[:240], "section": u["section"], "accepted": True})
+    return kept, dropped
+
+
+def tailor_docx(units: list[dict], resume_text: str, job: dict) -> dict:
+    """Format-preserving tailoring: proposes line-level rewrites that are applied to the original document."""
+    jd = f"{job['title']} at {job['company']} ({job.get('location', '')})\n\n{job.get('description', '')[:MAX_JOB_CHARS]}"
+    m = matching.match(resume_text, jd)
+    result = {"edits": [], "changes": [], "suggestions": [f"The posting mentions '{s}' - add it only if you have real experience with it." for s in m["missing"][:8]],
+              "match_score": m["score"], "missing_skills": m["missing"], "ai_used": False, "dropped_edits": 0,
+              "cover_note": f"Hi {job['company']} team, I'm excited to apply for the {job['title']} role. My experience with {', '.join(m['matched'][:4]) or 'software development'} aligns well with your requirements, and I'd love to contribute."}
+    if not available():
+        result["suggestions"].append("Connect an AI provider (the AI badge, top right) to get suggested rewrites. Your resume's formatting is never changed.")
+        return result
+    lines = "\n".join((f"[{u['id']}] {u['text']}" if u["editable"] else f"[locked] {u['text']}").replace("\t", "<TAB>") for u in units)
+    try:
+        res = _ask(DOCX_TAILOR_SYSTEM, f"JOB POSTING:\n{jd}\n\nRESUME LINES:\n{lines[:MAX_RESUME_CHARS * 2]}", 4000)
+        edits, dropped = vet_edits(units, res.get("edits"), resume_text)
+        for key in ("suggestions", "missing_skills"):
+            if isinstance(res.get(key), list) and res[key]:
+                result[key] = [str(x) for x in res[key]][:10]
+        if isinstance(res.get("match_score"), (int, float)):
+            result["match_score"] = int(res["match_score"])
+        if isinstance(res.get("cover_note"), str) and res["cover_note"].strip():
+            result["cover_note"] = res["cover_note"].strip()
+        result.update(edits=edits, dropped_edits=dropped, ai_used=bool(edits))
+        if not edits:
+            result["ai_error"] = "The model proposed no usable rewrites (they would have changed your layout or added facts that are not on your resume), so your resume is unchanged."
+    except Exception as exc:
+        result["ai_error"] = str(exc)
+    return result
+
+
 def tailor_resume(resume_text: str, job: dict) -> dict:
     jd = f"{job['title']} at {job['company']} ({job.get('location', '')})\n\n{job.get('description', '')[:MAX_JOB_CHARS]}"
     m = matching.match(resume_text, jd)

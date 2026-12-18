@@ -75,10 +75,21 @@ export default function Jobs({ notify, status, go, connectAi }) {
     await loadJobs()
   })
   const dismiss = async (id) => { await api(`/jobs/${id}/dismiss`, { method: 'POST' }); loadJobs() }
+  const trackApplied = (job) => run(`t${job.id}`, async () => {
+    if (!window.confirm(`Record that you already applied to ${job.title} at ${job.company} on their site? It will appear in your Applications as Applied.`)) return
+    await api(`/applications/track/${job.id}`, { method: 'POST', body: {} })
+    notify('Tracked in Applications. Watch your email for a confirmation.')
+    await loadJobs()
+  })
   const addManual = () => run('manual', async () => {
     await api('/jobs/manual', { method: 'POST', body: manual })
     setManual(null)
     await loadJobs()
+  })
+  const fetchLink = () => run('link', async () => {
+    const r = await api('/jobs/from-link', { method: 'POST', body: { url: manual.url } })
+    setManual({ company: r.company || manual.company, title: r.title || manual.title, url: r.url || manual.url, location: r.location || manual.location, description: r.description || manual.description })
+    notify(r.complete ? 'Details filled in. Check them, then click Add.' : "Found only the page title. Check the fields and paste the job description yourself.", !r.complete)
   })
 
   if (!opts || !settings) return <p>Loading…</p>
@@ -110,7 +121,7 @@ export default function Jobs({ notify, status, go, connectAi }) {
       </section>
 
       <section className="panel other-sites">
-        <span className="muted small">Also search the big job sites (opens in a new tab, you apply there; add what you find with “+ Add job manually”):</span>
+        <span className="muted small">Also search the big job sites (opens in a new tab). Every job in the table below has an <b>Apply on site ↗</b> button too, and <b>I applied there</b> adds a job you applied to yourself to your tracker. Add a job you found on these sites with “+ Add job manually”:</span>
         <div className="row gap wrap">
           {siteLinks(opts, settings).map(([name, url]) => <a key={name} className="button secondary" href={url} target="_blank" rel="noreferrer noopener">{name} ↗</a>)}
         </div>
@@ -148,13 +159,15 @@ export default function Jobs({ notify, status, go, connectAi }) {
                   {j.missing.slice(0, 3).map((s) => <span key={s} className="tag miss">{s}</span>)}
                 </td>
                 <td className="actions">
-                  <button className="secondary" onClick={() => setPrepFor(j.id)}>Interview prep</button>
-                  {j.application_id
-                    ? <button className="secondary" onClick={() => go('Applications')}>View application</button>
-                    : <>
-                        <button disabled={!!busy || !status?.has_resume} onClick={() => prepare(j.id)}>{busy === `p${j.id}` ? 'Tailoring…' : 'Tailor & draft'}</button>
-                        <button className="link" onClick={() => dismiss(j.id)}>Hide</button>
-                      </>}
+                  <div className="action-stack">
+                    {j.application_id
+                      ? <button className="secondary" onClick={() => go('Applications')}>View application</button>
+                      : <button disabled={!!busy || !status?.has_resume} onClick={() => prepare(j.id)}>{busy === `p${j.id}` ? 'Tailoring…' : 'Tailor & draft'}</button>}
+                    <a className="button secondary" href={j.url} target="_blank" rel="noreferrer noopener" title="Opens the original posting so you can apply there yourself">Apply on site ↗</a>
+                    <button className="secondary" onClick={() => setPrepFor(j.id)}>Interview prep</button>
+                    {!j.application_id && <button className="link" title="Applied on the original site yourself? Track it here" onClick={() => trackApplied(j)}>I applied there</button>}
+                    {!j.application_id && <button className="link" onClick={() => dismiss(j.id)}>Hide</button>}
+                  </div>
                 </td>
               </tr>
             ))}
@@ -173,7 +186,14 @@ export default function Jobs({ notify, status, go, connectAi }) {
         <div className="modal" onClick={() => setManual(null)}>
           <div className="dialog" onClick={(e) => e.stopPropagation()}>
             <h2>Add a job</h2>
-            {['company', 'title', 'url', 'location'].map((k) => (
+            <p className="muted small">Found a job on LinkedIn, Naukri, Indeed or a company site? Add it here to get the match score, a tailored resume, interview prep and tracking. For a company's own page you can paste the link and click Fetch; for the big job sites (which don't allow automated reading), copy the job description in by hand.</p>
+            <div className="row gap">
+              <label className="field" style={{ flex: 1 }}><span>Job link</span>
+                <input value={manual.url} placeholder="https://..." onChange={(e) => setManual({ ...manual, url: e.target.value })} />
+              </label>
+              <button className="secondary" disabled={!manual.url || !!busy} onClick={fetchLink}>{busy === 'link' ? 'Reading…' : 'Fetch details'}</button>
+            </div>
+            {['company', 'title', 'location'].map((k) => (
               <label className="field" key={k}><span>{k}</span>
                 <input value={manual[k]} onChange={(e) => setManual({ ...manual, [k]: e.target.value })} />
               </label>

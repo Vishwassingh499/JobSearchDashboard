@@ -56,6 +56,13 @@ def conn():
 def init():
     with conn() as c:
         c.executescript(SCHEMA)
+        # Columns added after the first release; older databases are upgraded in place.
+        for table, column, ddl in (
+            ("resume", "original_name", "TEXT"), ("resume", "base_docx", "BLOB"), ("resume", "format_kind", "TEXT"), ("resume", "format_note", "TEXT"),
+            ("applications", "edits", "TEXT"), ("applications", "resume_id", "INTEGER"),
+        ):
+            if column not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
 def get_settings() -> dict:

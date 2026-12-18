@@ -43,9 +43,13 @@ export default function Resume({ notify, refreshStatus, connectAi }) {
         </div>
         {resume ? (
           <>
-            <textarea className="editor" rows="28" value={text} onChange={(e) => setText(e.target.value)} />
+            <p className={`small ${resume.format_kind === 'text' ? 'error-text' : 'muted'}`}>
+              {resume.format_kind === 'docx' ? '✓ ' : resume.format_kind === 'pdf' ? '≈ ' : '⚠ '}{resume.format_note}
+            </p>
+            <textarea className="editor" rows="28" value={text} readOnly={resume.format_kind !== 'text'} onChange={(e) => setText(e.target.value)} />
+            {resume.format_kind !== 'text' && <p className="muted small">This is the text read from your file, used for matching and AI. To change it, edit your file and upload it again so the formatting stays in sync.</p>}
             <div className="row gap">
-              <button disabled={busy || text === resume.text} onClick={() => act(() => api('/resume', { method: 'PUT', body: { text } }), 'Saved')}>Save edits</button>
+              {resume.format_kind === 'text' && <button disabled={busy || text === resume.text} onClick={() => act(() => api('/resume', { method: 'PUT', body: { text } }), 'Saved')}>Save edits</button>}
               <button className="secondary" disabled={busy} onClick={() => act(() => api('/resume/analyze', { method: 'POST' }), 'Re-analysed')}>Re-analyse</button>
             </div>
           </>

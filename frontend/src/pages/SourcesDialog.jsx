@@ -8,8 +8,29 @@ export default function SourcesDialog({ onClose, onChanged, notify }) {
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [apis, setApis] = useState(null)
+  const [adz, setAdz] = useState({ app_id: '', app_key: '', country: 'in' })
+  const [adzBusy, setAdzBusy] = useState(false)
+  const [adzError, setAdzError] = useState('')
 
-  useEffect(() => { api('/sources').then(setData) }, [])
+  useEffect(() => { api('/sources').then(setData); api('/job-apis').then(setApis) }, [])
+
+  const connectAdzuna = async (e) => {
+    e.preventDefault()
+    setAdzBusy(true); setAdzError('')
+    try {
+      await api('/job-apis/adzuna', { method: 'POST', body: adz })
+      setApis(await api('/job-apis'))
+      setAdz({ app_id: '', app_key: '', country: adz.country })
+      notify('Adzuna connected. Search again to include its jobs.')
+      onChanged()
+    } catch (err) { setAdzError(err.message) } finally { setAdzBusy(false) }
+  }
+  const disconnectAdzuna = async () => {
+    await api('/job-apis/adzuna', { method: 'DELETE' })
+    setApis(await api('/job-apis'))
+    onChanged()
+  }
 
   const add = async (e) => {
     e.preventDefault()
@@ -58,6 +79,31 @@ export default function SourcesDialog({ onClose, onChanged, notify }) {
             </div>
           </div>
         ))}
+        <h3>More of the market: Adzuna <span className="muted">(free key)</span></h3>
+        <p className="muted small">
+          LinkedIn, Naukri and Indeed don't allow automated searching, so they can't be searched here. Adzuna is a licensed job search service that gathers listings from many job sites, including Indian ones,
+          and every result opens its original posting for you to apply. We can't promise any particular site is included. Get a free App ID and App Key at{' '}
+          <a href="https://developer.adzuna.com/signup" target="_blank" rel="noreferrer">developer.adzuna.com/signup</a>.
+        </p>
+        {apis?.adzuna.connected ? (
+          <p>Adzuna is connected ({apis.countries[apis.adzuna.country]}). Choose "Adzuna" in the Job source filter to search only it.
+            <button type="button" className="danger" onClick={disconnectAdzuna}>Disconnect</button></p>
+        ) : apis && (
+          <form onSubmit={connectAdzuna}>
+            <div className="row gap wrap">
+              <label className="field"><span>App ID</span><input required value={adz.app_id} onChange={(e) => setAdz({ ...adz, app_id: e.target.value })} autoComplete="off" /></label>
+              <label className="field"><span>App Key</span><input required type="password" value={adz.app_key} onChange={(e) => setAdz({ ...adz, app_key: e.target.value })} autoComplete="off" /></label>
+              <label className="field"><span>Country</span>
+                <select value={adz.country} onChange={(e) => setAdz({ ...adz, country: e.target.value })}>
+                  {Object.entries(apis.countries).map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+                </select>
+              </label>
+              <button type="submit" disabled={adzBusy}>{adzBusy ? 'Checking…' : 'Test & connect'}</button>
+            </div>
+            {adzError && <p className="error-text">{adzError}</p>}
+          </form>
+        )}
+
         <h3>Always-on remote job boards</h3>
         <p className="muted small">{data.feeds.join(', ')}. Pick one in the "Job source" filter to search only that board.</p>
       </div>

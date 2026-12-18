@@ -383,3 +383,280 @@ def test_add_and_remove_company_boards(monkeypatch):
     c.delete("/api/sources/lever/acme")
     boards = c.get("/api/sources").json()["boards"]
     assert "acme" not in boards["greenhouse"] and "acme" not in boards["lever"] and "paytm" in boards["lever"]
+
+
+def _formatted_docx() -> bytes:
+    import io
+
+    from docx import Document
+    from docx.shared import Pt, RGBColor
+
+    d = Document()
+    p = d.add_paragraph(); r = p.add_run("Jane Doe"); r.bold = True; r.font.size = Pt(22)
+    d.add_paragraph().add_run("jane@example.com | github.com/jane")
+    p = d.add_paragraph(); r = p.add_run("TECHNICAL SKILLS"); r.bold = True; r.font.color.rgb = RGBColor(0x1F, 0x3A, 0x5F)
+    p = d.add_paragraph(); r = p.add_run("Languages: "); r.bold = True; p.add_run("Python, JavaScript, SQL, Docker, Git, React, Node.js, PostgreSQL")
+    p = d.add_paragraph(style="List Bullet"); p.add_run("Built REST APIs in "); r = p.add_run("Python"); r.bold = True; p.add_run(" serving 20k requests a day, cutting latency by 30%.")
+    p = d.add_paragraph(); p.add_run("Acme Technologies"); p.add_run("\tJun 2025 - Dec 2025")
+    d.add_paragraph("Education: B.Tech in Computer Science, Example Institute of Technology, 2025, CGPA 8.4 out of 10.")
+    buf = io.BytesIO(); d.save(buf)
+    return buf.getvalue()
+
+
+def test_docx_line_edits_keep_every_bit_of_formatting():
+    import io
+
+    from docx import Document
+
+    from app import docx_edit
+
+    data = _formatted_docx()
+    us = docx_edit.units(docx_edit.load(data))
+    assert [u["editable"] for u in us] == [False, False, False, True, True, True, True]  # name, contact line and heading are locked
+    out = docx_edit.apply_edits(data, [
+        {"id": 3, "new": "Languages: Python, SQL, JavaScript, Docker, Git, React, Node.js, PostgreSQL", "accepted": True},
+        {"id": 4, "new": "Built and documented REST APIs in Python serving 20k requests a day, cutting latency by 30%.", "accepted": True},
+        {"id": 5, "new": "Acme Technologies, Bengaluru\tJun 2025 - Dec 2025", "accepted": True},
+        {"id": 6, "new": "Education: B.Tech in CS", "accepted": False},  # rejected edits are not applied
+    ])
+    before, after = Document(io.BytesIO(data)), Document(io.BytesIO(out))
+    assert len(before.paragraphs) == len(after.paragraphs)
+    para = {p.text.split(":")[0].split(" ")[0]: p for p in after.paragraphs if p.text}
+    assert para["Languages"].runs[0].text == "Languages: " and para["Languages"].runs[0].bold and "Python, SQL, JavaScript" in para["Languages"].text
+    built = para["Built"]
+    assert built.style.name == "List Bullet" and "documented" in built.text and [r.text for r in built.runs if r.bold] == ["Python"]
+    assert "\t" in para["Acme"].text and "Bengaluru" in para["Acme"].text and para["Education"].text.startswith("Education: B.Tech in Computer Science")
+    assert after.paragraphs[0].runs[0].font.size.pt == 22 and after.paragraphs[0].runs[0].bold
+    assert str(after.paragraphs[2].runs[0].font.color.rgb) == "1F3A5F"
+
+
+def test_vetting_blocks_edits_that_would_change_layout_or_invent_facts():
+    from app import ai, docx_edit
+
+    data = _formatted_docx()
+    us = docx_edit.units(docx_edit.load(data))
+    resume = "Python, JavaScript, SQL, Docker, Git, React. REST APIs serving 20k requests a day, latency cut by 30%."
+    good = {"id": 4, "text": "Built and documented REST APIs in Python serving 20k requests a day, cutting latency by 30%.", "reason": "More specific"}
+    kept, dropped = ai.vet_edits(us, [
+        good,
+        {"id": 3, "text": "Languages: Python, JavaScript, SQL, Docker, Kubernetes, Terraform, Git, React, Node.js, PostgreSQL"},  # skills not on the resume
+        {"id": 4, "text": "Built REST APIs in Python serving 50k requests a day, cutting latency by 80%."},  # invented numbers
+        {"id": 5, "text": "Acme Technologies " + "x" * 80 + "\tJun 2025 - Dec 2025"},  # far longer: would reflow the page
+        {"id": 2, "text": "SKILLS"},  # heading is locked
+        {"id": 99, "text": "nope"},
+    ], resume)
+    assert [e["id"] for e in kept] == [4] and kept[0]["section"] == "Technical Skills" and dropped == 5
+
+
+def test_upload_docx_propose_accept_reject_and_download(monkeypatch):
+    import io
+
+    from docx import Document
+
+    from app import ai
+
+    c = TestClient(app)
+    up = c.post("/api/resume", files={"file": ("Jane_Resume.docx", _formatted_docx(), "application/octet-stream")}).json()
+    assert up["format_kind"] == "docx" and "formatting is kept" in up["format_note"] and "base_docx" not in up
+    assert c.put("/api/resume", json={"text": "changed"}).status_code == 400  # text must stay in sync with the file
+
+    job = c.post("/api/jobs/manual", json={"company": "Initech", "title": "Backend Engineer", "url": "https://jobs.example/b", "location": "Pune", "description": "Python, PostgreSQL, Docker, REST."}).json()["id"]
+    monkeypatch.setattr(ai, "available", lambda: True)
+    monkeypatch.setattr(ai, "_ask", lambda *a, **k: {
+        "edits": [{"id": 4, "text": "Built and documented REST APIs in Python serving 20k requests a day, cutting latency by 30%.", "reason": "Highlights REST + Python"},
+                  {"id": 3, "text": "Languages: Python, SQL, JavaScript, Docker, Git, React, Node.js, PostgreSQL, Kubernetes", "reason": "bad: adds Kubernetes"}],
+        "suggestions": ["Learn Kubernetes basics"], "match_score": 82, "missing_skills": ["kubernetes"], "cover_note": "Hello Initech"})
+    app_id = c.post(f"/api/applications/prepare/{job}").json()["id"]
+    a = c.get(f"/api/applications/{app_id}").json()
+    assert a["format_kind"] == "docx" and len(a["edits"]) == 1 and a["edits"][0]["old"].startswith("Built REST APIs") and a["suggestions"]["dropped_edits"] == 1
+    assert a["edits"][0]["accepted"] is True
+
+    def download():
+        r = c.get(f"/api/applications/{app_id}/resume.docx")
+        assert r.status_code == 200 and "Jane_Resume-Initech.docx" in r.headers["content-disposition"]
+        return Document(io.BytesIO(r.content))
+
+    doc = download()
+    built = next(p for p in doc.paragraphs if p.text.startswith("Built"))
+    assert "documented" in built.text and built.style.name == "List Bullet" and [r.text for r in built.runs if r.bold] == ["Python"]
+    c.put(f"/api/applications/{app_id}", json={"edits": [{"id": 4, "accepted": False}]})
+    assert next(p for p in download().paragraphs if p.text.startswith("Built")).text.startswith("Built REST APIs")  # rejected edit leaves the original line
+    c.put(f"/api/applications/{app_id}", json={"edits": [{"id": 4, "accepted": True, "new": "Built reliable REST APIs in Python serving 20k requests a day, cutting latency by 30%."}]})
+    assert "reliable" in next(p for p in download().paragraphs if p.text.startswith("Built")).text  # the user's own rewording is applied
+
+
+def test_without_ai_a_formatted_resume_is_left_untouched(monkeypatch):
+    import io
+
+    from docx import Document
+
+    from app import ai
+
+    c = TestClient(app)
+    c.post("/api/resume", files={"file": ("Jane_Resume.docx", _formatted_docx(), "application/octet-stream")})
+    job = c.post("/api/jobs/manual", json={"company": "Hooli", "title": "Backend Engineer", "url": "https://jobs.example/h", "location": "Pune", "description": "Python, Kafka."}).json()["id"]
+    monkeypatch.setattr(ai, "available", lambda: False)
+    app_id = c.post(f"/api/applications/prepare/{job}").json()["id"]
+    a = c.get(f"/api/applications/{app_id}").json()
+    assert a["edits"] == [] and a["suggestions"]["ai_used"] is False
+    original = Document(io.BytesIO(_formatted_docx()))
+    sent = Document(io.BytesIO(c.get(f"/api/applications/{app_id}/resume.docx").content))
+    assert [p.text for p in sent.paragraphs] == [p.text for p in original.paragraphs]
+
+
+def test_pdf_is_converted_to_an_editable_word_file_with_formatting():
+    import io
+
+    import pytest
+
+    fitz = pytest.importorskip("fitz")
+    pytest.importorskip("pdf2docx")
+    from docx import Document
+
+    from app import docx_edit, resume as resume_io
+
+    pdf = fitz.open()
+    page = pdf.new_page()
+    page.insert_text((60, 70), "Jane Doe", fontsize=22, fontname="hebo")
+    page.insert_text((60, 100), "jane@example.com | Bengaluru, India", fontsize=9, fontname="helv")
+    page.insert_text((60, 140), "EXPERIENCE", fontsize=12, fontname="hebo")
+    page.insert_text((60, 165), "Built REST APIs in Python serving 20k requests a day and cutting latency by 30 percent.", fontsize=10, fontname="helv")
+    page.insert_text((60, 185), "Containerised three services with Docker and wrote CI pipelines for faster releases.", fontsize=10, fontname="helv")
+    data = pdf.tobytes()
+
+    base, kind, note = resume_io.prepare_base("resume.pdf", data)
+    assert kind == "pdf" and base and "converted to Word" in note
+    doc = docx_edit.load(base)
+    us = docx_edit.units(doc)
+    texts = [u["text"] for u in us]
+    assert any("Built REST APIs" in t for t in texts) and any("Jane Doe" in t for t in texts)
+    runs = [r for p in Document(io.BytesIO(base)).paragraphs for r in p.runs if r.text.strip()]
+    assert any(r.font.size and round(r.font.size.pt) == 22 for r in runs)  # the 22pt name kept its size
+    assert any(r.bold for r in runs)  # bold headings stay bold
+
+
+def test_application_is_only_marked_applied_when_you_confirm_it():
+    c = TestClient(app)
+    job = c.post("/api/jobs/manual", json={"company": "Soylent", "title": "Backend Engineer", "url": "https://jobs.example/s", "location": "Pune", "description": "Python, SQL."}).json()["id"]
+    app_id = c.post(f"/api/applications/prepare/{job}").json()["id"]
+
+    opened = c.post(f"/api/applications/{app_id}/start").json()  # download the resume and open the company's page
+    assert opened["apply_url"] == "https://jobs.example/s" and opened["resume_url"].endswith("/resume.docx")
+    a = c.get(f"/api/applications/{app_id}").json()
+    assert a["status"] == "draft" and a["applied_at"] is None and "opened" in [e["kind"] for e in a["events"]]  # opening the page is not applying
+
+    c.post(f"/api/applications/{app_id}/approve", json={"note": "Ref APP-4821, email 'Thanks for applying'"})
+    a = c.get(f"/api/applications/{app_id}").json()
+    assert a["status"] == "applied" and a["applied_at"] and "APP-4821" in a["notes"]
+    assert "confirmed" in a["events"][-1]["note"] and "APP-4821" in a["events"][-1]["note"]
+    assert c.post(f"/api/applications/{app_id}/approve").status_code == 400 and c.post(f"/api/applications/{app_id}/start").status_code == 400
+
+
+def test_import_job_details_from_a_pasted_link():
+    import pytest
+
+    from app import linkimport
+
+    page = '''<html><head><title>Careers</title><script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"Acme"},
+        {"@type":"JobPosting","title":"Site Reliability Engineer","hiringOrganization":{"@type":"Organization","name":"Acme Corp"},"jobLocationType":"TELECOMMUTE",
+        "jobLocation":{"@type":"Place","address":{"addressLocality":"Bengaluru","addressCountry":{"name":"India"}}},
+        "baseSalary":{"@type":"MonetaryAmount","currency":"INR","value":{"minValue":2400000,"maxValue":3600000,"unitText":"YEAR"}},
+        "description":"<p>Run <b>Kubernetes</b> in production.</p><ul><li>Terraform</li></ul>"}]}</script></head></html>'''
+    job = linkimport.parse_page(page, "https://acme.example/jobs/1")
+    assert job["complete"] and job["title"] == "Site Reliability Engineer" and job["company"] == "Acme Corp" and job["location"] == "Remote - Bengaluru, India"
+    assert "Posted salary: INR 2,400,000 - 3,600,000 per year" in job["description"] and "Kubernetes" in job["description"]
+    partial = linkimport.parse_page('<head><title>Backend Dev | Foo</title><meta property="og:site_name" content="Foo"><meta name="description" content="Join us"></head>', "https://foo.example/x")
+    assert not partial["complete"] and partial["company"] == "Foo" and partial["title"] == "Backend Dev | Foo"
+
+    for bad in ("https://www.linkedin.com/jobs/view/123", "https://in.indeed.com/viewjob?jk=1", "https://www.naukri.com/job-listings-x", "http://localhost:8000/x", "http://192.168.1.5/job", "ftp://x.example/a", "not a link"):
+        with pytest.raises(linkimport.LinkError):
+            linkimport._check_url(bad)
+    r = TestClient(app).post("/api/jobs/from-link", json={"url": "https://www.linkedin.com/jobs/view/123"})
+    assert r.status_code == 422 and "doesn't allow automated reading" in r.json()["detail"]
+
+
+def test_adzuna_results_link_out_and_never_pass_off_guesses_as_posted_pay():
+    import asyncio
+
+    from app import feeds, salary
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return {"count": 2, "results": [
+                {"id": "1", "title": "**Backend** **Engineer**", "company": {"display_name": "Acme"}, "location": {"display_name": "Bengaluru, Karnataka"},
+                 "description": "Build **Python** services", "redirect_url": "https://www.adzuna.in/land/ad/1", "created": "2026-12-01T00:00:00Z", "salary_min": 1800000, "salary_max": 2600000, "salary_is_predicted": "0"},
+                {"id": "2", "title": "Java Developer", "company": {"display_name": "Globex"}, "location": {"display_name": "Pune"},
+                 "description": "Java", "redirect_url": "https://www.adzuna.in/land/ad/2", "salary_min": 900000, "salary_max": 1200000, "salary_is_predicted": "1"}]}
+
+    calls = []
+
+    class Client:
+        async def get(self, url, params=None, **kw):
+            calls.append((url, params))
+            return Resp()
+
+    jobs = asyncio.run(feeds.fetch_adzuna(Client(), {"app_id": "a", "app_key": "k", "country": "in"}, "backend engineer", "bangalore", pages=1))
+    assert calls[0][0].endswith("/jobs/in/search/1") and calls[0][1]["where"] == "bangalore" and calls[0][1]["what"] == "backend engineer"
+    assert [j["title"] for j in jobs] == ["Backend Engineer", "Java Developer"] and jobs[0]["description"].endswith("Build Python services")
+    assert jobs[0]["url"].startswith("https://www.adzuna.in/") and jobs[0]["source"] == "Adzuna"
+    assert salary.for_job(jobs[0], {ENTRY})["source"] == "posted" and salary.for_job(jobs[1], {ENTRY})["source"] == "estimate"  # Adzuna's predicted salary is a guess
+
+
+def test_connect_adzuna_with_free_keys_and_search_it(monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from app import feeds, jobapis
+
+    c = TestClient(app)
+    assert c.get("/api/job-apis").json()["adzuna"]["connected"] is False
+
+    async def fake_probe(client, creds):
+        if creds["app_key"] != "good":
+            raise feeds.AdzunaError("Adzuna rejected these keys. Check the App ID and App Key from your Adzuna account.")
+        return 120
+
+    monkeypatch.setattr(feeds, "probe_adzuna", fake_probe)
+    bad = c.post("/api/job-apis/adzuna", json={"app_id": "id", "app_key": "nope", "country": "in"})
+    assert bad.status_code == 400 and "rejected" in bad.json()["detail"] and not c.get("/api/job-apis").json()["adzuna"]["connected"]
+    assert c.post("/api/job-apis/adzuna", json={"app_id": "id", "app_key": "good", "country": "xx"}).status_code == 400
+    assert c.post("/api/job-apis/adzuna", json={"app_id": "id", "app_key": "good", "country": "in"}).status_code == 200
+    assert c.get("/api/job-apis").json()["adzuna"] == {"connected": True, "country": "in"}
+    assert oct(jobapis._path().stat().st_mode & 0o777) == "0o600"
+
+    seen = []
+
+    async def fake_adzuna(client, creds, what, where, pages=3):
+        seen.append((what, where))
+        return [{"source": "Adzuna", "external_id": "9", "company": "Acme", "title": "Site Reliability Engineer", "location": "Bengaluru", "url": "https://www.adzuna.in/land/ad/9", "description": "", "posted_at": ""}]
+
+    @asynccontextmanager
+    async def fake_client():
+        yield None
+
+    monkeypatch.setattr(sources, "fetch_adzuna", fake_adzuna)
+    monkeypatch.setattr(sources, "make_client", fake_client)
+    monkeypatch.setattr(sources, "ATS_FETCHERS", {})
+    monkeypatch.setattr(sources, "FEED_FETCHERS", {})
+    settings = {"role": "Site Reliability Engineer (SRE)", "custom_title": "", "location": "Bangalore", "source": "All sources", "levels": [], "boards": {}}
+    found, stats = asyncio.run(sources.discover(settings, None))
+    assert seen == [("site reliability engineer", "bangalore")] and found[0]["url"].startswith("https://www.adzuna.in/") and stats["by_source"] == {"Adzuna": 1}
+    asyncio.run(sources.discover({**settings, "custom_title": "sre, mts", "location": "Remote"}, None))
+    assert seen[1:] == [("sre remote", ""), ("mts remote", "")]  # one search per keyword; "remote" has no city
+
+    c.delete("/api/job-apis/adzuna")
+    assert c.get("/api/job-apis").json()["adzuna"]["connected"] is False
+    _, stats = asyncio.run(sources.discover({**settings, "source": "Adzuna"}, None))
+    assert "not connected" in stats["errors"][0]
+
+
+def test_track_a_job_you_applied_to_yourself():
+    c = TestClient(app)
+    job = c.post("/api/jobs/manual", json={"company": "Umbrella", "title": "SRE", "url": "https://www.naukri.com/job/123", "location": "Bangalore", "description": "Kubernetes"}).json()["id"]
+    app_id = c.post(f"/api/applications/track/{job}", json={"note": "Naukri ref 9981"}).json()["id"]
+    a = c.get(f"/api/applications/{app_id}").json()
+    assert a["status"] == "applied" and a["applied_at"] and a["suggestions"]["tracked_only"] and "9981" in a["notes"] and a["url"].endswith("/job/123")
+    assert "yourself" in a["events"][-1]["note"] and c.get(f"/api/applications/{app_id}/resume.docx").status_code == 200
+    assert c.post(f"/api/applications/track/{job}").status_code == 400 and c.post("/api/applications/track/999999").status_code == 404
