@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 import httpx
@@ -107,11 +108,11 @@ def _request(method: str, url: str, cfg: dict, **kwargs) -> httpx.Response:
     if cfg.get("api_key"):
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
     try:
-        resp = httpx.request(method, url, headers=headers, timeout=180, verify=ssl_context(), **kwargs)
+        resp = httpx.request(method, url, headers=headers, timeout=cfg.get("timeout", 180), verify=ssl_context(), **kwargs)
     except httpx.ConnectError:
         raise AIError(f"Could not connect to {url.split('/chat')[0].split('/models')[0]}. Is the service running and reachable from this network?")
     except httpx.TimeoutException:
-        raise AIError("The AI provider took too long to respond.")
+        raise AIError(f"The AI provider didn't answer within {int(cfg.get('timeout', 180))} seconds. Check your network or proxy, or try another provider or model.")
     except httpx.HTTPError as e:
         raise AIError(f"Network error talking to the AI provider: {type(e).__name__}")
     if resp.status_code >= 400:
@@ -122,7 +123,7 @@ def _request(method: str, url: str, cfg: dict, **kwargs) -> httpx.Response:
 def _chat(cfg: dict, system: str, user: str, max_tokens: int) -> str:
     if cfg["provider"] == "anthropic":
         import anthropic
-        client = anthropic.Anthropic(api_key=cfg["api_key"], http_client=httpx.Client(verify=ssl_context(), timeout=120))
+        client = anthropic.Anthropic(api_key=cfg["api_key"], http_client=httpx.Client(verify=ssl_context(), timeout=cfg.get("timeout", 120)))
         try:
             msg = client.messages.create(model=cfg["model"], max_tokens=max_tokens, system=system, messages=[{"role": "user", "content": user}])
         except anthropic.AuthenticationError:
@@ -154,7 +155,7 @@ def list_models(provider: str, api_key: str, base_url: str) -> dict:
     spec = PROVIDERS.get(provider)
     if not spec or provider == "anthropic":
         return {"models": [], "suggested": ANTHROPIC_MODEL if provider == "anthropic" else ""}
-    cfg = {"provider": provider, "api_key": api_key.strip(), "base_url": (base_url or spec["base_url"]).strip()}
+    cfg = {"provider": provider, "api_key": api_key.strip(), "base_url": (base_url or spec["base_url"]).strip(), "timeout": 25}
     if not cfg["base_url"]:
         raise AIError("Enter the API base URL first.")
     data = _request("GET", f"{cfg['base_url'].rstrip('/')}/models", cfg).json()
@@ -207,16 +208,20 @@ def connect(provider: str, api_key: str, model: str, base_url: str) -> None:
         raise ValueError("Enter the API base URL.")
     if not cfg["model"]:
         raise ValueError("Choose a model (click 'Load models').")
+    probe = {**cfg, "timeout": 35}  # a connection test must fail fast; real work later gets the long timeout
+    deadline = time.monotonic() + 60
     try:
-        _chat(cfg, "Reply with the word ok.", "ping", 1000)  # raises AIError if it doesn't work
+        _chat(probe, "Reply with the word ok.", "ping", 200)  # raises AIError if it doesn't work
     except AIError as first:
         # A 404 usually means that particular model isn't available to this key (retired, not enabled, not pulled). Try the provider's best alternatives.
         if first.status != 404 or provider not in ("gemini", "openrouter", "custom"):
             raise
         alternatives = [m for m in ranked(provider, list_models(provider, cfg["api_key"], cfg["base_url"])["models"]) if m != cfg["model"]][:5]
         for m in alternatives:
+            if time.monotonic() > deadline:
+                break
             try:
-                _chat({**cfg, "model": m}, "Reply with the word ok.", "ping", 1000)
+                _chat({**probe, "model": m}, "Reply with the word ok.", "ping", 200)
             except AIError:
                 continue
             cfg["model"] = m

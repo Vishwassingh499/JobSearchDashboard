@@ -87,6 +87,7 @@ export default function AiDialog({ status, onClose, onChanged, notify }) {
         {!!models.length && <p className="muted small">{models.length} models available. Pick one in the box above.</p>}
 
         {error && <p className="error-text">{error}</p>}
+        {busy === 'connect' && <p className="muted small">Sending a test message to the provider. On a slow network this can take up to a minute; it stops with a message if nothing comes back.</p>}
         <div className="row gap">
           <button type="submit" disabled={!!busy}>{busy === 'connect' ? 'Testing…' : connected ? 'Replace' : 'Test & connect'}</button>
           <button type="button" className="secondary" onClick={onClose}>Cancel</button>
