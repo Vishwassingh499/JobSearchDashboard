@@ -15,6 +15,21 @@ export default function App() {
   const [toast, setToast] = useState(null)
   const [gmailOpen, setGmailOpen] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
+  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || 'light')
+
+  useEffect(() => { document.documentElement.dataset.theme = theme }, [theme])
+  useEffect(() => {
+    // Follow the system setting until the user picks a theme explicitly.
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onChange = (e) => { if (!localStorage.getItem('theme')) setTheme(e.matches ? 'dark' : 'light') }
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+  const toggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark'
+    localStorage.setItem('theme', next)
+    setTheme(next)
+  }
 
   const refreshStatus = useCallback(() => api('/status').then(setStatus).catch(() => {}), [])
   useEffect(() => { refreshStatus() }, [refreshStatus])
@@ -36,6 +51,9 @@ export default function App() {
           ))}
         </nav>
         <div className="badges">
+          <button className="theme-toggle" onClick={toggleTheme} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`} title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}>
+            {theme === 'dark' ? '☀️ Light' : '🌙 Dark'}
+          </button>
           <button className={`badge ${status?.ai_enabled ? 'ok' : 'warn'}`} onClick={() => setAiOpen(true)} title={status?.ai_enabled ? `${status.ai_provider} / ${status.ai_model}` : 'Click to connect an AI provider'}>
             AI: {status?.ai_enabled ? `${status.ai_provider} on` : 'off (basic mode)'}
           </button>

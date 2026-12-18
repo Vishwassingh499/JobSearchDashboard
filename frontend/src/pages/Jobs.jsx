@@ -1,8 +1,32 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { api } from '../api.js'
-import { Score, Select } from '../components.jsx'
+import { Salary, Score, Select } from '../components.jsx'
+import PrepDialog from './PrepDialog.jsx'
+import SourcesDialog from './SourcesDialog.jsx'
 
-export default function Jobs({ notify, status, go }) {
+// LinkedIn experience-level codes per level (same order as the Level options): 1 intern, 2 entry, 3 associate, 4 mid-senior, 5 director.
+const LINKEDIN_LEVEL = ['1', '2,3', '3,4', '4', '4,5']
+
+function siteLinks(opts, s) {
+  const e = encodeURIComponent
+  const q = (s.custom_title || '').split(',')[0].trim() || opts.search_terms[s.role] || 'software engineer'
+  const loc = { 'Any location': '', 'Delhi NCR': 'Delhi', 'India (any city)': 'India' }[s.location] ?? s.location
+  const codes = [...new Set(s.levels.flatMap((l) => (LINKEDIN_LEVEL[opts.levels.indexOf(l)] || '').split(',')).filter(Boolean))].join(',')
+  const slug = (t) => t.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  return [
+    ['LinkedIn', `https://www.linkedin.com/jobs/search/?keywords=${e(q)}${loc ? `&location=${e(loc)}` : ''}${codes ? `&f_E=${e(codes)}` : ''}`],
+    ['Naukri', `https://www.naukri.com/${slug(q)}-jobs${loc && loc !== 'Remote' ? `-in-${slug(loc)}` : ''}`],
+    ['Indeed', `https://in.indeed.com/jobs?q=${e(q)}${loc ? `&l=${e(loc)}` : ''}`],
+    ['Glassdoor', `https://www.glassdoor.co.in/Job/jobs.htm?sc.keyword=${e(q)}${loc ? `&locKeyword=${e(loc)}` : ''}`],
+    ['Foundit', `https://www.foundit.in/srp/results?query=${e(q)}${loc ? `&locations=${e(loc)}` : ''}`],
+    ['Google Jobs', `https://www.google.com/search?q=${e(`${q} jobs ${loc}`.trim())}&ibp=htl;jobs`],
+  ]
+}
+
+export default function Jobs({ notify, status, go, connectAi }) {
+  const [prepFor, setPrepFor] = useState(null)
+  const [sourcesOpen, setSourcesOpen] = useState(false)
+  const [customTitle, setCustomTitle] = useState('')
   const [opts, setOpts] = useState(null)
   const [settings, setSettings] = useState(null)
   const [jobs, setJobs] = useState([])
@@ -12,7 +36,7 @@ export default function Jobs({ notify, status, go }) {
   const [dirty, setDirty] = useState(false)
 
   const loadJobs = useCallback(() => api(`/jobs?min_score=${minScore}`).then(setJobs), [minScore])
-  useEffect(() => { api('/options').then(setOpts); api('/settings').then(setSettings) }, [])
+  useEffect(() => { api('/options').then(setOpts); api('/settings').then((s) => { setSettings(s); setCustomTitle(s.custom_title || '') }) }, [])
   useEffect(() => { loadJobs() }, [loadJobs])
 
   const update = async (patch) => {
@@ -36,7 +60,8 @@ export default function Jobs({ notify, status, go }) {
     const r = await api('/jobs/search', { method: 'POST' })
     setDirty(false)
     const failed = r.errors.length
-    notify(`Fetched ${r.fetched} postings, ${r.found} match your filters` + (failed ? `. ${failed} source(s) failed: ${r.errors[0]}` : ''), failed > 0 && r.fetched === 0)
+    const sourceCount = Object.keys(r.by_source || {}).length
+    notify(`Fetched ${r.fetched.toLocaleString()} postings from ${sourceCount} sources, ${r.found} match your filters` + (failed ? `. ${failed} source(s) failed: ${r.errors[0]}` : ''), failed > 0 && r.fetched === 0)
     await loadJobs()
   })
   const prepare = (id) => run(`p${id}`, async () => {
@@ -62,6 +87,11 @@ export default function Jobs({ notify, status, go }) {
     <>
       <section className="panel filters">
         <Select label="Role" value={settings.role} options={opts.roles} onChange={(v) => update({ role: v })} />
+        <label className="field"><span>Or job title keywords <em className="sub">(overrides role)</em></span>
+          <input value={customTitle} placeholder="e.g. SRE, solutions architect" onChange={(e) => setCustomTitle(e.target.value)}
+            onBlur={() => customTitle !== (settings.custom_title || '') && update({ custom_title: customTitle })}
+            onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()} />
+        </label>
         <Select label="Location" value={settings.location} options={opts.locations} onChange={(v) => update({ location: v })} />
         <Select label="Job source" value={settings.source} options={opts.sources} onChange={(v) => update({ source: v })} />
         <div className="field"><span>Level <em className="sub">(select one or more)</em></span>
@@ -74,8 +104,17 @@ export default function Jobs({ notify, status, go }) {
             ))}
           </div>
         </div>
-        <button className={dirty ? 'pulse' : ''} onClick={search} disabled={!!busy}>{busy === 'search' ? 'Searching…' : 'Search jobs'}</button>
+        <button className={dirty ? 'pulse' : ''} onClick={search} disabled={!!busy}>{busy === 'search' ? 'Searching… (up to a minute)' : 'Search jobs'}</button>
+        <button className="secondary" onClick={() => setSourcesOpen(true)}>Companies</button>
         {dirty && <span className="muted hint">Filters changed. Search again to fetch matching postings.</span>}
+      </section>
+
+      <section className="panel other-sites">
+        <span className="muted small">Also search the big job sites (opens in a new tab, you apply there; add what you find with “+ Add job manually”):</span>
+        <div className="row gap wrap">
+          {siteLinks(opts, settings).map(([name, url]) => <a key={name} className="button secondary" href={url} target="_blank" rel="noreferrer noopener">{name} ↗</a>)}
+        </div>
+        <span className="muted small">These sites have no public API and don't allow automated scraping, so they are opened for you rather than searched here.</span>
       </section>
 
       {!status?.has_resume && <div className="callout">Upload your resume to get match scores and tailored drafts.</div>}
@@ -94,19 +133,22 @@ export default function Jobs({ notify, status, go }) {
           </div>
         </div>
         <table>
-          <thead><tr><th>Match</th><th>Company</th><th>Role</th><th>Location</th><th>Source</th><th>Skills</th><th /></tr></thead>
+          <thead><tr><th>Match</th><th>Company</th><th>Role</th><th>Location</th><th>Salary</th><th>Source</th><th>Skills</th><th /></tr></thead>
           <tbody>
             {jobs.map((j) => (
               <tr key={j.id}>
                 <td><Score value={j.match_score} /></td>
                 <td>{j.company}</td>
                 <td><a href={j.url} target="_blank" rel="noreferrer">{j.title}</a></td>
-                <td>{j.location}</td><td>{j.source}</td>
+                <td>{j.location}</td>
+                <td className="nowrap"><Salary salary={j.salary} /></td>
+                <td>{j.source}</td>
                 <td className="skills">
                   {j.matched.slice(0, 5).map((s) => <span key={s} className="tag ok">{s}</span>)}
                   {j.missing.slice(0, 3).map((s) => <span key={s} className="tag miss">{s}</span>)}
                 </td>
                 <td className="actions">
+                  <button className="secondary" onClick={() => setPrepFor(j.id)}>Interview prep</button>
                   {j.application_id
                     ? <button className="secondary" onClick={() => go('Applications')}>View application</button>
                     : <>
@@ -116,11 +158,17 @@ export default function Jobs({ notify, status, go }) {
                 </td>
               </tr>
             ))}
-            {!jobs.length && <tr><td colSpan="7" className="muted">No jobs yet. Pick your filters and click “Search jobs”.</td></tr>}
+            {!jobs.length && <tr><td colSpan="8" className="muted">No jobs yet. Pick your filters and click “Search jobs”.</td></tr>}
           </tbody>
         </table>
       </section>
 
+      {prepFor && <PrepDialog jobId={prepFor} notify={notify} connectAi={connectAi} onClose={() => setPrepFor(null)} />}
+      {sourcesOpen && <SourcesDialog notify={notify} onChanged={() => setDirty(true)} onClose={() => setSourcesOpen(false)} />}
+      <p className="muted small attribution">
+        Job data from {Object.entries(opts.source_links).map(([name, url], i) => <span key={name}>{i ? ', ' : ''}<a href={url} target="_blank" rel="noreferrer">{name}</a></span>)}.
+        Every job links to its original posting.
+      </p>
       {manual && (
         <div className="modal" onClick={() => setManual(null)}>
           <div className="dialog" onClick={(e) => e.stopPropagation()}>

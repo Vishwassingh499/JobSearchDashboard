@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, application_id INTEGER NOT NULL REFERENCES applications(id),
     ts TEXT DEFAULT CURRENT_TIMESTAMP, kind TEXT, note TEXT, message_id TEXT
 );
+CREATE TABLE IF NOT EXISTS prep (
+    job_id INTEGER PRIMARY KEY REFERENCES jobs(id), content TEXT NOT NULL, ai_used INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_msg ON events(application_id, message_id) WHERE message_id IS NOT NULL;
 """
 

@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,8 +14,8 @@ from fastapi.responses import Response  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
-from . import ai, db, mailbox, matching, resume as resume_io, sources  # noqa: E402
-from .options import LEVELS, LOCATIONS, ROLES, SOURCES, STATUSES  # noqa: E402
+from . import ai, db, feeds, mailbox, matching, prep, resume as resume_io, salary, sources  # noqa: E402
+from .options import LEVELS, LOCATIONS, ROLES, ROLE_SEARCH_TERM, SOURCE_LINKS, SOURCES, STATUSES  # noqa: E402
 
 app = FastAPI(title="Job Search Dashboard")
 db.init()
@@ -41,7 +43,8 @@ def log_event(c, app_id: int, kind: str, note: str = "", message_id: str | None 
 # ---------- meta ----------
 @app.get("/api/options")
 def options():
-    return {"roles": list(ROLES), "locations": list(LOCATIONS), "sources": SOURCES, "levels": LEVELS, "statuses": STATUSES}
+    return {"roles": list(ROLES), "locations": list(LOCATIONS), "sources": SOURCES, "levels": LEVELS, "statuses": STATUSES,
+            "search_terms": ROLE_SEARCH_TERM, "source_links": SOURCE_LINKS}
 
 
 @app.get("/api/status")
@@ -124,6 +127,42 @@ def put_settings(values: dict):
     return db.get_settings()
 
 
+# ---------- company job boards ----------
+class SourceAdd(BaseModel):
+    text: str
+
+
+@app.get("/api/sources")
+def get_sources():
+    return {"boards": db.get_settings()["boards"], "feeds": list(feeds.FEED_FETCHERS)}
+
+
+@app.post("/api/sources/add")
+async def add_source(body: SourceAdd):
+    """Add a company by pasting its careers link (boards.greenhouse.io/x, jobs.lever.co/x, jobs.ashbyhq.com/x) or just its name."""
+    pairs = feeds.parse_company_input(body.text)
+    if not pairs:
+        raise HTTPException(400, "Paste a careers link from boards.greenhouse.io, jobs.lever.co or jobs.ashbyhq.com, or type the company name.")
+    async with feeds.make_client() as client:
+        counts = await asyncio.gather(*[feeds.probe_board(client, ats, slug) for ats, slug in pairs])
+    found = [(ats, slug, n) for (ats, slug), n in zip(pairs, counts) if n > 0]
+    if not found:
+        raise HTTPException(404, "No open job board was found for that. Check the link, or find the company's careers page and copy the Greenhouse, Lever or Ashby link from it.")
+    boards = {k: list(v) for k, v in db.get_settings()["boards"].items()}
+    for ats, slug, _ in found:
+        if slug.lower() not in [s.lower() for s in boards.setdefault(ats, [])]:
+            boards[ats].append(slug)
+    db.save_settings({"boards": boards})
+    return {"added": [{"board": feeds.ATS_LABEL[a], "slug": s, "jobs": n} for a, s, n in found], "boards": boards}
+
+
+@app.delete("/api/sources/{ats}/{slug}")
+def remove_source(ats: str, slug: str):
+    boards = {k: [s for s in v if s != slug] if k == ats else list(v) for k, v in db.get_settings()["boards"].items()}
+    db.save_settings({"boards": boards})
+    return {"boards": boards}
+
+
 # ---------- resume ----------
 @app.post("/api/resume")
 async def upload_resume(file: UploadFile = File(...)):
@@ -202,8 +241,9 @@ def list_jobs(min_score: int = 0, show_dismissed: bool = False):
         manual = r["source"] == "Manual"
         if manual or (
             (settings["source"] in ("All sources", r["source"]))
-            and sources.passes_filters(r, settings["role"], settings["location"], settings["levels"])
+            and sources.passes_filters(r, settings["role"], settings["location"], settings["levels"], settings.get("custom_title", ""))
         ):
+            r["salary"] = salary.for_job(r, sources.job_level(r["title"], r["description"]))
             r.pop("description")
             out.append(parse_job(r))
     return out
@@ -224,7 +264,7 @@ def add_manual_job(job: ManualJob):
         m = matching.match(r["text"], f"{job.title}\n{job.description}") if r else {"score": 0, "matched": [], "missing": []}
         cur = c.execute(
             "INSERT INTO jobs(source, external_id, company, title, location, url, description, match_score, matched, missing) VALUES ('Manual',?,?,?,?,?,?,?,?,?)",
-            (now(), job.company, job.title, job.location, job.url, job.description, m["score"], json.dumps(m["matched"]), json.dumps(m["missing"])),
+            (uuid.uuid4().hex, job.company, job.title, job.location, job.url, job.description, m["score"], json.dumps(m["matched"]), json.dumps(m["missing"])),
         )
     return {"id": cur.lastrowid}
 
@@ -234,6 +274,28 @@ def dismiss_job(job_id: int):
     with db.conn() as c:
         c.execute("UPDATE jobs SET dismissed=1 WHERE id=?", (job_id,))
     return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/prep")
+def make_prep(job_id: int, refresh: bool = False):
+    """Interview preparation guide for a job. Saved, so reopening is instant; refresh=true rebuilds it (e.g. after changing your resume)."""
+    with db.conn() as c:
+        stored = c.execute("SELECT content FROM prep WHERE job_id=?", (job_id,)).fetchone()
+        if stored and not refresh:
+            return json.loads(stored["content"])
+        job = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not job:
+            raise HTTPException(404, "Job not found")
+        r = latest_resume(c)
+    job = dict(job)
+    resume_text = r["text"] if r else None
+    levels = sources.job_level(job["title"], job["description"] or "")
+    result = prep.build(job, resume_text, levels)
+    result["salary"] = salary.for_job({**job, "description": job["description"] or ""}, levels)
+    result = prep.enhance(result, job, resume_text)  # network call, so no database connection is held open
+    with db.conn() as c:
+        c.execute("INSERT OR REPLACE INTO prep(job_id, content, ai_used, created_at) VALUES (?,?,?,?)", (job_id, json.dumps(result), int(result["ai_used"]), now()))
+    return result
 
 
 # ---------- applications ----------
@@ -273,11 +335,13 @@ def prepare_bulk(limit: int = 10):
 
 
 def _application(c, app_id: int) -> dict:
-    row = c.execute("""SELECT a.*, j.company, j.title, j.location, j.url, j.source, j.match_score
+    row = c.execute("""SELECT a.*, j.company, j.title, j.location, j.url, j.source, j.match_score, j.description AS job_description
                        FROM applications a JOIN jobs j ON j.id = a.job_id WHERE a.id=?""", (app_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Application not found")
     d = dict(row)
+    description = d.pop("job_description") or ""
+    d["salary"] = salary.for_job({"title": d["title"], "location": d["location"], "description": description}, sources.job_level(d["title"], description))
     d["suggestions"] = json.loads(d["suggestions"] or "{}")
     d["events"] = db.rows(c, "SELECT ts, kind, note FROM events WHERE application_id=? ORDER BY id", (app_id,))
     return d

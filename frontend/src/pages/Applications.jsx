@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { api } from '../api.js'
-import { Score, StatusPill, fmtDate } from '../components.jsx'
+import { Salary, Score, StatusPill, fmtDate } from '../components.jsx'
+import PrepDialog from './PrepDialog.jsx'
 
 const MANUAL_STATUSES = ['applied', 'acknowledged', 'assessment', 'interview', 'offer', 'rejected', 'withdrawn']
 
-export default function Applications({ notify }) {
+export default function Applications({ notify, connectAi }) {
   const [apps, setApps] = useState([])
   const [open, setOpen] = useState(null)
   const [filter, setFilter] = useState('all')
@@ -39,12 +40,13 @@ export default function Applications({ notify }) {
           </tbody>
         </table>
       </section>
-      {open && <Detail id={open} notify={notify} onClose={() => { setOpen(null); load() }} />}
+      {open && <Detail id={open} notify={notify} connectAi={connectAi} onClose={() => { setOpen(null); load() }} />}
     </>
   )
 }
 
-function Detail({ id, notify, onClose }) {
+function Detail({ id, notify, connectAi, onClose }) {
+  const [prepOpen, setPrepOpen] = useState(false)
   const [a, setA] = useState(null)
   const [resume, setResume] = useState('')
   const [cover, setCover] = useState('')
@@ -82,7 +84,9 @@ function Detail({ id, notify, onClose }) {
           <h2>{a.title} <small className="muted">@ {a.company}</small></h2>
           <button className="link" onClick={onClose}>Close ✕</button>
         </div>
-        <p><StatusPill status={a.status} /> <a href={a.url} target="_blank" rel="noreferrer">Open job posting ↗</a> {s.match_score != null && <>Match <Score value={s.match_score} /></>}</p>
+        <p><StatusPill status={a.status} /> <a href={a.url} target="_blank" rel="noreferrer">Open job posting ↗</a> {s.match_score != null && <>Match <Score value={s.match_score} /></>}
+          {a.salary && <> &nbsp;Salary: <Salary salary={a.salary} /></>} &nbsp;<button className="secondary" onClick={() => setPrepOpen(true)}>Interview prep</button></p>
+        {prepOpen && <PrepDialog jobId={a.job_id} notify={notify} connectAi={connectAi} onClose={() => setPrepOpen(false)} />}
         {!s.ai_used && <p className="muted">Basic mode: your content is not rewritten. Connect an AI provider (AI badge, top right) for tailoring. {s.ai_error && <span className="error-text">({s.ai_error})</span>}</p>}
 
         <div className="two-col">

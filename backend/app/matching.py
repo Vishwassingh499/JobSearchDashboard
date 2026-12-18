@@ -19,6 +19,9 @@ SKILLS = [
     "confluence", "sas", "vba", "dashboards",
     # design
     "wireframing", "prototyping", "user research", "adobe xd", "design systems",
+    # SRE / security / embedded
+    "prometheus", "grafana", "datadog", "splunk", "opentelemetry", "observability", "helm", "istio", "argo cd",
+    "owasp", "penetration testing", "threat modeling", "siem", "iam", "encryption", "rtos", "firmware", "i2c", "spi", "uart",
 ]
 
 ALIASES = {"golang": "go", "reactjs": "react", "react.js": "react", "nodejs": "node.js", "node": "node.js", "postgres": "postgresql",
