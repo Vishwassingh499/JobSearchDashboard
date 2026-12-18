@@ -4,6 +4,8 @@ FastAPI + React app that finds entry-level software jobs, tailors your resume to
 
 ## Run
 
+Full setup, refresh and troubleshooting steps are in [Deploy Dashboard.md](<Deploy Dashboard.md>).
+
 ```bash
 # Backend
 cd backend
