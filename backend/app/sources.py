@@ -3,8 +3,8 @@ import asyncio
 import re
 
 from . import jobapis, matching
-from .feeds import ATS_FETCHERS, ATS_LABEL, FEED_FETCHERS, fetch_adzuna, make_client, ssl_context, strip_html  # noqa: F401  (some re-exported)
-from .options import ADZUNA_WHERE, LEVELS, LOCATIONS, ROLE_SEARCH_TERM, ROLES, UNGATED_ROLES, title_has
+from .feeds import ATS_FETCHERS, ATS_LABEL, FEED_FETCHERS, fetch_adzuna, fetch_jsearch, fetch_serpapi, make_client, ssl_context, strip_html  # noqa: F401  (some re-exported)
+from .options import ADZUNA_WHERE, LEVELS, LOCATIONS, PLACE_TEXT, ROLE_SEARCH_TERM, ROLES, UNGATED_ROLES, title_has
 
 INTERN, ENTRY, MID, SENIOR, LEAD = LEVELS
 
@@ -86,11 +86,24 @@ async def discover(settings: dict, resume_text: str | None) -> tuple[list[dict],
             terms = [t.strip() for t in custom.split(",") if t.strip()][:3] or [ROLE_SEARCH_TERM.get(role, "software engineer")]
             for term in terms:
                 tasks[f"Adzuna:{term}"] = limited(fetch_adzuna(client, adzuna, term + (" remote" if location == "Remote" else ""), ADZUNA_WHERE.get(location, "")))
+        # Google Jobs and JSearch bill per request, so use at most two search terms each.
+        paid_terms = [t.strip() for t in custom.split(",") if t.strip()][:2] or [ROLE_SEARCH_TERM.get(role, "software engineer")]
+        serpapi_key, jsearch_key = jobapis.keyed("serpapi"), jobapis.keyed("jsearch")
+        for term in paid_terms:
+            query = term + (" remote" if location == "Remote" else "")
+            if serpapi_key and want("Google Jobs"):
+                tasks[f"Google Jobs:{term}"] = limited(fetch_serpapi(client, serpapi_key, query, PLACE_TEXT.get(location, "India")))
+            if jsearch_key and want("JSearch"):
+                place = PLACE_TEXT.get(location, "India")
+                tasks[f"JSearch:{term}"] = limited(fetch_jsearch(client, jsearch_key, f"{query} in {place}" if location != "Remote" else query))
         results = await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     jobs, errors, seen, by_source = [], [], set(), {}
     if source == "Adzuna" and not adzuna:
         errors.append("Adzuna: not connected. Add your free Adzuna key under Companies.")
+    for name, key, label in (("Google Jobs", serpapi_key, "SerpApi"), ("JSearch", jsearch_key, "JSearch")):
+        if source == name and not key:
+            errors.append(f"{name}: not connected. Add your {label} key under Companies.")
     for name, res in zip(tasks, results):
         if isinstance(res, Exception):
             errors.append(f"{name}: {type(res).__name__} {str(res)[:80]}")

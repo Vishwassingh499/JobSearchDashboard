@@ -304,6 +304,85 @@ async def fetch_adzuna(client: httpx.AsyncClient, creds: dict, what: str, where:
     return out
 
 
+# ---- Google Jobs (via SerpApi) and JSearch: licensed APIs that return listings from LinkedIn, Indeed, Glassdoor and others ---------
+class JobApiError(Exception):
+    pass
+
+
+def _api_status(name: str, r: httpx.Response) -> None:
+    if r.status_code in (401, 403):
+        raise JobApiError(f"{name} rejected the API key. Check it in your {name} account.")
+    if r.status_code == 429:
+        raise JobApiError(f"{name}: monthly or rate limit reached on your plan.")
+    if r.status_code >= 400:
+        raise JobApiError(f"{name} returned an error ({r.status_code}).")
+
+
+async def probe_serpapi(client: httpx.AsyncClient, api_key: str) -> int | None:
+    """Checks the key with SerpApi's account endpoint, which doesn't use up a search. Returns searches left, if reported."""
+    try:
+        r = await client.get("https://serpapi.com/account.json", params={"api_key": api_key})
+    except httpx.HTTPError as e:
+        raise JobApiError(f"Could not reach SerpApi ({type(e).__name__}).")
+    _api_status("SerpApi", r)
+    left = r.json().get("total_searches_left")
+    return int(left) if isinstance(left, (int, float)) else None
+
+
+async def probe_jsearch(client: httpx.AsyncClient, api_key: str) -> None:
+    try:
+        r = await client.get("https://api.openwebninja.com/jsearch/search", params={"query": "software engineer", "num_pages": 1}, headers={"x-api-key": api_key})
+    except httpx.HTTPError as e:
+        raise JobApiError(f"Could not reach JSearch ({type(e).__name__}).")
+    _api_status("JSearch", r)
+
+
+async def fetch_serpapi(client: httpx.AsyncClient, api_key: str, query: str, place: str = "", pages: int = 2) -> list[dict]:
+    """Google Jobs results. Each page is one SerpApi search (10 jobs) against the user's plan."""
+    params = {"engine": "google_jobs", "q": query, "api_key": api_key, "hl": "en", **({"location": place} if place else {})}
+    out = []
+    for _ in range(pages):
+        r = await client.get("https://serpapi.com/search.json", params=params)
+        _api_status("SerpApi", r)
+        data = r.json()
+        if data.get("error"):
+            if "hasn't returned any results" in data["error"]:
+                break
+            raise JobApiError(f"SerpApi: {str(data['error'])[:120]}")
+        for j in data.get("jobs_results") or []:
+            ext = j.get("detected_extensions") or {}
+            options = j.get("apply_options") or []
+            link = (options[0].get("link") if options else "") or j.get("share_link", "")
+            pay = f"Salary listed: {ext['salary']}.\n" if ext.get("salary") else ""
+            out.append({
+                "source": "Google Jobs", "via": (j.get("via") or "").removeprefix("via ").strip(), "external_id": str(j.get("job_id") or link)[:200],
+                "company": (j.get("company_name") or "").strip() or "Unknown company", "title": (j.get("title") or "").strip(), "location": (j.get("location") or "").strip(),
+                "url": link, "description": pay + (j.get("description") or ""), "posted_at": "",
+            })
+        token = (data.get("serpapi_pagination") or {}).get("next_page_token")
+        if not token:
+            break
+        params = {**params, "next_page_token": token}
+    return out
+
+
+async def fetch_jsearch(client: httpx.AsyncClient, api_key: str, query: str, country: str = "in", pages: int = 2) -> list[dict]:
+    r = await client.get("https://api.openwebninja.com/jsearch/search", params={"query": query, "page": 1, "num_pages": pages, "country": country, "date_posted": "month"},
+                         headers={"x-api-key": api_key})
+    _api_status("JSearch", r)
+    out = []
+    for j in r.json().get("data") or []:
+        place = ", ".join(p for p in (j.get("job_city"), j.get("job_state"), j.get("job_country")) if p)
+        pay = salary_line(j.get("job_min_salary"), j.get("job_max_salary"), j.get("job_salary_currency") or "USD", _period(j.get("job_salary_period")) or "year")
+        out.append({
+            "source": "JSearch", "via": (j.get("job_publisher") or "").strip(), "external_id": str(j.get("job_id") or j.get("job_apply_link"))[:200],
+            "company": (j.get("employer_name") or "").strip() or "Unknown company", "title": (j.get("job_title") or "").strip(),
+            "location": place + (" (Remote)" if j.get("job_is_remote") and "remote" not in place.lower() else ""),
+            "url": j.get("job_apply_link", ""), "description": pay + (j.get("job_description") or ""), "posted_at": j.get("job_posted_at_datetime_utc") or "",
+        })
+    return out
+
+
 # ---- adding a company by link or name ---------------------------------------------------------------------------
 _SLUG = r"([A-Za-z0-9][\w.-]{0,60})"
 _LINKS = [

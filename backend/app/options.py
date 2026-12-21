@@ -80,18 +80,21 @@ LOCATIONS = {
 }
 
 COMPANY_BOARD_SOURCES = ["Greenhouse", "Lever", "Ashby"]
-SOURCES = ["All sources", *COMPANY_BOARD_SOURCES, "Remotive", "RemoteOK", "Himalayas", "Jobicy", "We Work Remotely", "Arbeitnow", "Adzuna"]
+SOURCES = ["All sources", *COMPANY_BOARD_SOURCES, "Remotive", "RemoteOK", "Himalayas", "Jobicy", "We Work Remotely", "Arbeitnow", "Adzuna", "Google Jobs", "JSearch"]
 
 # Credit and link back to each source (RemoteOK, Jobicy and Adzuna require it in their terms).
 SOURCE_LINKS = {
     "Greenhouse": "https://www.greenhouse.com/", "Lever": "https://www.lever.co/", "Ashby": "https://www.ashbyhq.com/",
     "Remotive": "https://remotive.com/", "RemoteOK": "https://remoteok.com/", "Himalayas": "https://himalayas.app/",
     "Jobicy": "https://jobicy.com/", "We Work Remotely": "https://weworkremotely.com/", "Arbeitnow": "https://www.arbeitnow.com/",
-    "Adzuna": "https://www.adzuna.com/",
+    "Adzuna": "https://www.adzuna.com/", "Google Jobs": "https://serpapi.com/google-jobs-api", "JSearch": "https://www.openwebninja.com/api/jsearch",
 }
 
 # Adzuna's "where" for each location choice (blank = whole country).
 ADZUNA_WHERE = {"Bangalore": "bangalore", "Hyderabad": "hyderabad", "Pune": "pune", "Chennai": "chennai", "Mumbai": "mumbai", "Delhi NCR": "delhi"}
+# Free-text place for Google Jobs / JSearch queries.
+PLACE_TEXT = {"Bangalore": "Bengaluru, Karnataka, India", "Hyderabad": "Hyderabad, Telangana, India", "Pune": "Pune, Maharashtra, India", "Chennai": "Chennai, Tamil Nadu, India",
+              "Mumbai": "Mumbai, Maharashtra, India", "Delhi NCR": "Delhi, India", "India (any city)": "India"}
 
 LEVELS = ["Intern / Trainee", "Entry level (SDE 1)", "Mid level (SDE 2)", "Senior (SDE 3)", "Lead / Staff / Principal"]
 

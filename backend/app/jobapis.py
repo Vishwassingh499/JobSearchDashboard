@@ -39,3 +39,24 @@ def clear_adzuna() -> None:
     data = _load()
     data.pop("adzuna", None)
     _store(data)
+
+
+# Services that need a single API key: SerpApi (Google Jobs) and JSearch (LinkedIn, Indeed, Glassdoor, ... via Google for Jobs).
+KEYED = ("serpapi", "jsearch")
+
+
+def keyed(name: str) -> str | None:
+    d = _load().get(name)
+    return d.get("api_key") if isinstance(d, dict) and d.get("api_key") else None
+
+
+def save_keyed(name: str, api_key: str) -> None:
+    data = _load()
+    data[name] = {"api_key": api_key.strip()}
+    _store(data)
+
+
+def clear_keyed(name: str) -> None:
+    data = _load()
+    data.pop(name, None)
+    _store(data)

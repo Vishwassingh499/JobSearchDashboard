@@ -60,7 +60,7 @@ def init():
         for table, column, ddl in (
             ("resume", "original_name", "TEXT"), ("resume", "base_docx", "BLOB"), ("resume", "format_kind", "TEXT"), ("resume", "format_note", "TEXT"),
             ("applications", "edits", "TEXT"), ("applications", "resume_id", "INTEGER"),
-            ("jobs", "ats", "TEXT"), ("jobs", "apply_url", "TEXT"),
+            ("jobs", "ats", "TEXT"), ("jobs", "apply_url", "TEXT"), ("jobs", "via", "TEXT"),
         ):
             if column not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")

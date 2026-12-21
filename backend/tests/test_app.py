@@ -837,3 +837,85 @@ def test_ai_connect_falls_back_when_the_chosen_model_is_not_available(monkeypatc
             ai.connect("gemini", "key", "gemini-2.5-flash", "")  # other errors are not retried
     finally:
         ai.disconnect()
+
+
+def test_google_jobs_and_jsearch_listings_from_licensed_apis(monkeypatch):
+    import httpx
+    import pytest
+    from contextlib import asynccontextmanager
+
+    from app import feeds, jobapis
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if request.url.host == "serpapi.com" and request.url.path == "/account.json":
+            return httpx.Response(200, json={"total_searches_left": 87}) if request.url.params["api_key"] == "good" else httpx.Response(401, json={"error": "Invalid API key"})
+        if request.url.host == "serpapi.com":
+            if request.url.params.get("next_page_token"):
+                return httpx.Response(200, json={"jobs_results": [{"title": "QA Engineer", "company_name": "Initech", "location": "Pune", "via": "via Naukri", "job_id": "b2", "apply_options": []}]})
+            return httpx.Response(200, json={"jobs_results": [{
+                "title": "SRE", "company_name": "Acme", "location": "Bengaluru, Karnataka", "via": "via LinkedIn", "job_id": "a1", "description": "Run Kubernetes.",
+                "detected_extensions": {"salary": "₹12–18 LPA"}, "apply_options": [{"title": "LinkedIn", "link": "https://www.linkedin.com/jobs/view/1"}, {"title": "Indeed", "link": "https://in.indeed.com/viewjob?jk=1"}],
+            }], "serpapi_pagination": {"next_page_token": "tok"}})
+        if request.headers["x-api-key"] != "good":
+            return httpx.Response(401, json={"message": "Unauthorized"})
+        return httpx.Response(200, json={"status": "OK", "data": [{
+            "job_id": "j1", "employer_name": "Globex", "job_title": "Backend Engineer", "job_city": "Bengaluru", "job_state": "KA", "job_country": "IN", "job_publisher": "Glassdoor",
+            "job_apply_link": "https://www.glassdoor.co.in/job/1", "job_description": "Python", "job_min_salary": 1500000, "job_max_salary": 2500000, "job_salary_currency": "INR",
+            "job_salary_period": "YEAR", "job_posted_at_datetime_utc": "2026-12-01T00:00:00.000Z", "job_is_remote": False}]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    google = asyncio.run(feeds.fetch_serpapi(client, "good", "sre", "Bengaluru, Karnataka, India"))
+    assert [j["title"] for j in google] == ["SRE", "QA Engineer"] and len(calls) == 2  # followed the next-page token once
+    assert google[0]["source"] == "Google Jobs" and google[0]["via"] == "LinkedIn" and google[0]["url"] == "https://www.linkedin.com/jobs/view/1" and "₹12–18 LPA" in google[0]["description"]
+    assert google[1]["via"] == "Naukri" and google[1]["url"] == ""  # no apply link given -> nothing made up
+    js = asyncio.run(feeds.fetch_jsearch(client, "good", "backend engineer in Bengaluru"))
+    assert js[0]["via"] == "Glassdoor" and js[0]["location"] == "Bengaluru, KA, IN" and "Posted salary: INR 1,500,000 - 2,500,000 per year" in js[0]["description"]
+    assert asyncio.run(feeds.probe_serpapi(client, "good")) == 87
+    with pytest.raises(feeds.JobApiError, match="rejected"):
+        asyncio.run(feeds.probe_serpapi(client, "bad"))
+    with pytest.raises(feeds.JobApiError, match="rejected"):
+        asyncio.run(feeds.fetch_jsearch(client, "bad", "x"))
+
+    # connect / disconnect through the API
+    @asynccontextmanager
+    async def fake_client():
+        yield client
+
+    monkeypatch.setattr(feeds, "make_client", fake_client)
+    c = TestClient(app)
+    assert c.get("/api/job-apis").json()["serpapi"]["connected"] is False
+    assert c.post("/api/job-apis/key/serpapi", json={"api_key": "bad"}).status_code == 400 and c.post("/api/job-apis/key/nope", json={"api_key": "x"}).status_code == 404
+    assert c.post("/api/job-apis/key/serpapi", json={"api_key": "good"}).json() == {"connected": True, "searches_left": 87}
+    assert c.post("/api/job-apis/key/jsearch", json={"api_key": "good"}).json()["connected"] is True
+    assert "Google Jobs" in c.get("/api/options").json()["sources"] and "JSearch" in c.get("/api/options").json()["sources"]
+
+    # search uses them (two terms at most) and only when connected
+    from app import sources
+    seen = []
+
+    async def fake_serp(cl, key, query, place, pages=2):
+        seen.append(("serp", key, query, place))
+        return [{"source": "Google Jobs", "via": "LinkedIn", "external_id": "z", "company": "Acme", "title": "SRE Engineer", "location": "Bengaluru", "url": "u", "description": "", "posted_at": ""}]
+
+    async def fake_js(cl, key, query, country="in", pages=2):
+        seen.append(("js", key, query))
+        return []
+
+    monkeypatch.setattr(sources, "fetch_serpapi", fake_serp)
+    monkeypatch.setattr(sources, "fetch_jsearch", fake_js)
+    monkeypatch.setattr(sources, "make_client", fake_client)
+    monkeypatch.setattr(sources, "ATS_FETCHERS", {})
+    monkeypatch.setattr(sources, "FEED_FETCHERS", {})
+    settings = {"role": "Site Reliability Engineer (SRE)", "custom_title": "sre, mts, devops", "location": "Bangalore", "source": "All sources", "levels": [], "boards": {}}
+    found, stats = asyncio.run(sources.discover(settings, None))
+    assert [s[2] for s in seen if s[0] == "serp"] == ["sre", "mts"] and [s[2] for s in seen if s[0] == "js"] == ["sre in Bengaluru, Karnataka, India", "mts in Bengaluru, Karnataka, India"]
+    assert found[0]["via"] == "LinkedIn" and stats["by_source"]["Google Jobs"] == 2
+
+    c.delete("/api/job-apis/key/serpapi")
+    c.delete("/api/job-apis/key/jsearch")
+    seen.clear()
+    _, stats = asyncio.run(sources.discover({**settings, "source": "JSearch"}, None))
+    assert not seen and "not connected" in stats["errors"][0]

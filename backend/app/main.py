@@ -147,7 +147,41 @@ class AdzunaKeys(BaseModel):
 @app.get("/api/job-apis")
 def job_apis():
     a = jobapis.adzuna()
-    return {"adzuna": {"connected": bool(a), "country": a["country"] if a else None}, "countries": {k: v[0] for k, v in feeds.ADZUNA_COUNTRIES.items()}}
+    return {"adzuna": {"connected": bool(a), "country": a["country"] if a else None}, "countries": {k: v[0] for k, v in feeds.ADZUNA_COUNTRIES.items()},
+            **{name: {"connected": bool(jobapis.keyed(name))} for name in jobapis.KEYED}}
+
+
+class ApiKey(BaseModel):
+    api_key: str
+
+
+@app.post("/api/job-apis/key/{name}")
+async def connect_keyed_api(name: str, body: ApiKey):
+    """Google Jobs (SerpApi) and JSearch: verifies the key, then saves it on this computer."""
+    if name not in jobapis.KEYED:
+        raise HTTPException(404, "Unknown service")
+    key = body.api_key.strip()
+    if not key:
+        raise HTTPException(400, "Enter your API key.")
+    left = None
+    async with feeds.make_client() as client:
+        try:
+            if name == "serpapi":
+                left = await feeds.probe_serpapi(client, key)
+            else:
+                await feeds.probe_jsearch(client, key)
+        except feeds.JobApiError as e:
+            raise HTTPException(400, str(e))
+    jobapis.save_keyed(name, key)
+    return {"connected": True, "searches_left": left}
+
+
+@app.delete("/api/job-apis/key/{name}")
+def disconnect_keyed_api(name: str):
+    if name not in jobapis.KEYED:
+        raise HTTPException(404, "Unknown service")
+    jobapis.clear_keyed(name)
+    return {"connected": False}
 
 
 @app.post("/api/job-apis/adzuna")
@@ -272,11 +306,11 @@ async def search_jobs():
     with db.conn() as c:
         for j in found:
             c.execute(
-                """INSERT INTO jobs(source, external_id, company, title, location, url, description, posted_at, match_score, matched, missing, ats, apply_url)
-                   VALUES (:source,:external_id,:company,:title,:location,:url,:description,:posted_at,:match_score,:matched_json,:missing_json,:ats,:apply_url)
+                """INSERT INTO jobs(source, external_id, company, title, location, url, description, posted_at, match_score, matched, missing, ats, apply_url, via)
+                   VALUES (:source,:external_id,:company,:title,:location,:url,:description,:posted_at,:match_score,:matched_json,:missing_json,:ats,:apply_url,:via)
                    ON CONFLICT(source, external_id) DO UPDATE SET match_score=excluded.match_score, matched=excluded.matched, missing=excluded.missing,
-                       ats=excluded.ats, apply_url=excluded.apply_url""",
-                {"ats": None, "apply_url": None, **j, "matched_json": json.dumps(j["matched"]), "missing_json": json.dumps(j["missing"])},
+                       ats=excluded.ats, apply_url=excluded.apply_url, via=excluded.via""",
+                {"ats": None, "apply_url": None, "via": None, **j, "matched_json": json.dumps(j["matched"]), "missing_json": json.dumps(j["missing"])},
             )
     return {"found": len(found), **info}
 

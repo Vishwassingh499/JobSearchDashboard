@@ -3,6 +3,39 @@ import { api } from '../api.js'
 
 const GROUPS = [['greenhouse', 'Greenhouse'], ['lever', 'Lever'], ['ashby', 'Ashby']]
 
+function KeyForm({ id, label, blurb, url, connected, notify, onChanged }) {
+  const [key, setKey] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const connect = async (e) => {
+    e.preventDefault()
+    setBusy(true); setError('')
+    try {
+      const r = await api(`/job-apis/key/${id}`, { method: 'POST', body: { api_key: key } })
+      setKey('')
+      notify(`${label} connected${r.searches_left != null ? ` (${r.searches_left} searches left on your plan)` : ''}. Search again to include its jobs.`)
+      onChanged()
+    } catch (err) { setError(err.message) } finally { setBusy(false) }
+  }
+  const disconnect = async () => { await api(`/job-apis/key/${id}`, { method: 'DELETE' }); onChanged() }
+  return (
+    <div style={{ marginBottom: 10 }}>
+      <b>{label}</b> <span className="muted small">{blurb} <a href={url} target="_blank" rel="noreferrer">Get a key ↗</a></span>
+      {connected ? (
+        <p>Connected. Choose “{id === 'serpapi' ? 'Google Jobs' : 'JSearch'}” in the Job source filter to search only it. <button type="button" className="danger" onClick={disconnect}>Disconnect</button></p>
+      ) : (
+        <form onSubmit={connect}>
+          <div className="row gap wrap">
+            <label className="field"><span>API key</span><input required type="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" /></label>
+            <button type="submit" disabled={busy}>{busy ? 'Checking…' : 'Test & connect'}</button>
+          </div>
+          {error && <p className="error-text">{error}</p>}
+        </form>
+      )}
+    </div>
+  )
+}
+
 export default function SourcesDialog({ onClose, onChanged, notify }) {
   const [data, setData] = useState(null)
   const [text, setText] = useState('')
@@ -81,7 +114,7 @@ export default function SourcesDialog({ onClose, onChanged, notify }) {
         ))}
         <h3>More of the market: Adzuna <span className="muted">(free key)</span></h3>
         <p className="muted small">
-          LinkedIn, Naukri and Indeed don't allow automated searching, so they can't be searched here. Adzuna is a licensed job search service that gathers listings from many job sites, including Indian ones,
+          LinkedIn, Naukri and Indeed don't allow automated searching, so they can't be searched here directly (see the services below). Adzuna is a licensed job search service that gathers listings from many job sites, including Indian ones,
           and every result opens its original posting for you to apply. We can't promise any particular site is included. Get a free App ID and App Key at{' '}
           <a href="https://developer.adzuna.com/signup" target="_blank" rel="noreferrer">developer.adzuna.com/signup</a>.
         </p>
@@ -103,6 +136,18 @@ export default function SourcesDialog({ onClose, onChanged, notify }) {
             {adzError && <p className="error-text">{adzError}</p>}
           </form>
         )}
+
+        <h3>LinkedIn, Indeed, Glassdoor, Naukri, Google Jobs…</h3>
+        <p className="muted small">
+          These sites forbid scraping and have no public search API, so this app never scrapes them. Two licensed services do the searching for you instead and return
+          listings from those sites; each result opens the original posting to apply. Both are paid services with small free plans, and every search uses part of your plan.
+          Which sites show up is up to the service, so some may be missing.
+        </p>
+        {[['serpapi', 'Google Jobs (SerpApi)', 'Google’s job listings, which gather LinkedIn, Indeed, Glassdoor and often Naukri/Foundit postings.', 'https://serpapi.com/users/sign_up'],
+          ['jsearch', 'JSearch (OpenWeb Ninja)', 'Real-time postings from LinkedIn, Indeed, Glassdoor, ZipRecruiter and other sites.', 'https://app.openwebninja.com']].map(([id, label, blurb, url]) => (
+          <KeyForm key={id} id={id} label={label} blurb={blurb} url={url} connected={apis?.[id]?.connected} notify={notify}
+            onChanged={async () => { setApis(await api('/job-apis')); onChanged() }} />
+        ))}
 
         <h3>Always-on remote job boards</h3>
         <p className="muted small">{data.feeds.join(', ')}. Pick one in the "Job source" filter to search only that board.</p>

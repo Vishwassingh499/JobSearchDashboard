@@ -153,7 +153,7 @@ export default function Jobs({ notify, status, go, connectAi }) {
                 <td><a href={j.url} target="_blank" rel="noreferrer">{j.title}</a></td>
                 <td>{j.location}</td>
                 <td className="nowrap"><Salary salary={j.salary} /></td>
-                <td>{j.source}</td>
+                <td>{j.source}{j.via && <div className="muted small">via {j.via}</div>}</td>
                 <td className="skills">
                   {j.matched.slice(0, 5).map((s) => <span key={s} className="tag ok">{s}</span>)}
                   {j.missing.slice(0, 3).map((s) => <span key={s} className="tag miss">{s}</span>)}
